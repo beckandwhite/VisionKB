@@ -405,7 +405,7 @@ python3 frontend.py -env PRD-iCloud-Screenshots --port 8000 --open
    Vision ok → Annotated → Wiki-ingested*, plus a time-equivalent backlog
    (`avg latency × remaining` → ETA + projected finish), status chips
    (`ok / fail / error / pending`, plus `ingested` + `thumbnails` from the builder), and a per-run latency sparkline.
- - **Timeline** — rows based on tracker `files`, enriched from `_annotations.jsonl` and
+ - **Timeline** — rows based on tracker `sources`, enriched from `_annotations.jsonl` and
    `wiki.ndjson` (filename key), newest first; filters by modification-time range,
    tag / status / free-text search; click a row to expand available OCR / entities /
    tags and an "open original" link. Pending tracker files are included with empty
