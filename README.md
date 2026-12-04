@@ -491,7 +491,7 @@ python3 frontend.py -env PRD-iCloud-Screenshots --port 8000 --open
 | File | Purpose |
 |---|---|
 | `_annotations.jsonl` | one JSON record per image (append, never rewritten) |
-| `_tracker.json` | per-file registry (filename + `mtime_iso` + `processed_at`) and run summary — the progress ledger |
+| `_tracker.json` | versioned registry (`sources` + `tasks` + `runs`; see "Tracker format") — the progress ledger |
 | `tracker.py` | shared tracker module used by `backend.py` and `frontend.py` |
 | `config_loader.py` | per-environment config + artifact paths (used by `backend.py` + `frontend.py`) |
 | `telemetry.log` | (retired) telemetry now lives in `_tracker.json` |
@@ -504,39 +504,62 @@ python3 frontend.py -env PRD-iCloud-Screenshots --port 8000 --open
 
 ## Tracker format (`_tracker.json`)
 
-A per-file registry plus a per-run summary. Each entry is keyed by the file's
-absolute path; `processed_at == null` means *unprocessed*.
+A versioned, self-maintaining registry: a source manifest, a per-`(source, work)`
+task map, and a per-run summary. The on-disk payload carries `schema_version` 3.
 
 ```json
 {
-  "files": {
-    "/abs/path/Screenshot 2026-08-13 at 20.10.40.png": {
-      "filename":      "Screenshot 2026-08-13 at 20.10.40.png",
-      "mtime_iso":     "2026-08-13T18:10:54.850418+00:00",
-      "processed_at":  "2026-08-16T09:28:00.000000+00:00",
-      "quality_score": 5,
-      "status":        "ok"
+  "schema_version": 3,
+  "sources": {
+    "/abs/path/Screenshot 2026-08-25 at 11.51.49.png": {
+      "filename":      "Screenshot 2026-08-25 at 11.51.49.png",
+      "created_at":    "2026-08-25T09:51:55.521349+00:00",
+      "modified_at":   "2026-08-25T09:51:55.521812+00:00",
+      "discovered_at": "2026-08-25T14:31:23.659223+00:00",
+      "missing":       false
+    }
+  },
+  "tasks": {
+    "b3f9c1a4e2d7…": {
+      "source_key":        "/abs/path/Screenshot 2026-08-25 at 11.51.49.png",
+      "work_name":         "work1",
+      "input_modified_at": "2026-08-25T09:51:55.521812+00:00",
+      "status":            "finished",
+      "worker_started_at": "2026-08-25T10:53:11.478622+00:00",
+      "worker_id":         "myhost:4242",
+      "worker_finished_at": "2026-08-25T10:53:44.490565+00:00",
+      "retry_count":       0
     }
   },
   "runs": {
-    "last_run_at":        "2026-08-20T13:10:21+00:00",
-    "last_count_param":   10,
-    "total_files":        2027,
-    "processed":          5,
-    "unprocessed":        2022,
+    "last_run_at":        "2026-11-20T06:45:41.568450+00:00",
+    "last_count_param":   0,
+    "total_files":        2516,
+    "processed":          7473,
+    "unprocessed":        81,
     "new_this_run":       0,
-    "processed_this_run": 0,
-    "errors_this_run":    0,
-    "status":             "nothing-to-process"
+    "processed_this_run": 2,
+    "errors_this_run":    2,
+    "status":             "running",
+    "task_counts":        { "work1": { "finished": 2505, "pending": 13 } }
   }
 }
 ```
 
-- `status` per file: `pending` (not yet done), `ok` / `fail` (just classified),
-   `backfilled` (auto-seeded from an existing `_annotations.jsonl` line).
-- `runs.status`: `completed`, `nothing-to-process`.
-- Old flat-index checkpoints (`last_processed_index`, …) are detected and ignored;
-  the registry is rebuilt from the folder + existing annotations on first run.
+- **`sources`** — keyed by the source's absolute path; each record holds `filename`,
+  `created_at`, `modified_at`, `discovered_at`, and `missing`. `reconcile` appends new
+  files and refreshes the timestamps of existing records while keeping their identity
+  and `discovered_at`.
+- **`tasks`** — one task per `(source, work)`, keyed by a stable SHA-256 of
+  `source_key` + NUL + `work_name`. A task stores worker lifecycle only:
+  `input_modified_at` and `status` (`pending`, `running`, `finished`, `error`), plus
+  `worker_started_at`, `worker_id`, `worker_finished_at`, and `retry_count` (a failed
+  task also records `last_error` / `last_error_at`). A changed source `modified_at`
+  resets the task to `pending` and clears the worker fields (the re-ingest path).
+- **`runs`** — the last run's summary; `status` is `reconciled`, `running`,
+  `completed`, or `deadline-reached`, and `task_counts` gives per-work finished/pending.
+- Old flat-index / pre-schema-3 checkpoints (`last_processed_index`, `files`, …) are
+  detected and ignored; the registry is rebuilt from the folder on first run.
 
 ---
 
