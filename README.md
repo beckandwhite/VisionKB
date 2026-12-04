@@ -17,7 +17,7 @@ Use cases in mind:
 ## TLDR
 
 ```bash
-# 1. Start the backend (and keep it running) for for you input folder: 
+# 1. Start the backend (and keep it running) for your input folder: 
 python3 backend.py --screenshot-dir '~/Library/Mobile Documents/com~apple~CloudDocs/Screenshots/'
 
 # 2. Start the frontend a few minutes later (once you see progress on the backend) to view the results in a browser:
@@ -121,7 +121,7 @@ On macOS, no `pip` install required — the scripts are **stdlib-only**.
 ### Ollama models (must be pulled)
 
 ```bash
-ollama pull muse-glimmer:30b-mlx     # Lare vision model  (relative slow: ~90s/image on an M5 Pro Macbook Pro)
+ollama pull muse-glimmer:30b-mlx     # Large vision model  (relatively slow: ~90s/image on an M5 Pro Macbook Pro)
 ollama pull nomic-embed-text         # embedding model
 ```
 
@@ -478,7 +478,7 @@ python3 frontend.py -env PRD-iCloud-Screenshots --port 8000 --open
   thumbnails are isolated under `.workspace/<env>/`.
 - **Cost: ~90 s/image with muse-glimmer:30b.** Ollama is effectively single-stream,
   so Python "concurrency" won't speed up vision. For the full ~2,000 images, see the
-   dedup + cheaper-model strategy in see [implementation.md](Plans/implementation.md).
+   dedup + cheaper-model strategy in [implementation.md](Plans/implementation.md).
   - **python3 is 3.11**: scripts remain stdlib-only.
  - **OCR is the vision model's, English-leaning:** non-English text won't be read
    well (there is no separate tesseract/ffmpeg in the pipeline; image ops use
