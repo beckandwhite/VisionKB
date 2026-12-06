@@ -14,6 +14,10 @@ this server reconstructs telemetry rows from it via tracker.telemetry_from_track
 Endpoints:
     GET /                          -> index.html
     GET /app.js / /style.css      -> static assets
+    GET /health                   -> liveness probe: {"status": "ok", "version": <sha>};
+                                     also answered at /ready, /ping, /alive and the
+                                     /healthz-style aliases. Never raises; 200 even when
+                                     the tracker/config artifacts are absent.
     GET /api/overview              -> backlog status + ETA (remaining + speed window)
     GET /api/timeline             -> merged rows (annotations x tracker x wiki),
                                      newest first, capped with has_more
@@ -33,11 +37,13 @@ Usage:
 
 import argparse
 import contextlib
+import functools
 import json
 import logging
 import math
 import mimetypes
 import os
+import subprocess  # nosec B404
 import sys
 import time
 import webbrowser
@@ -78,11 +84,61 @@ MAX_POST_BODY = 65536  # 64 KB — ample for a config JSON
 # (DECISIONS.md #35: the runtime stays stdlib-only).
 log = logging.getLogger("frontend")
 
-# Health/liveness probes are polled in a tight loop by orchestrators; logging them
-# at INFO would flood the operational trail, so route them to DEBUG instead.
-QUIET_REQUEST_PATHS = frozenset(
-    {"/health", "/healthz", "/_health", "/health-check", "/ready", "/readyz"}
+# Liveness/health probes (issue #90). A server that is up but has no tracker or
+# config data is still "healthy", so the /health route is a *pure liveness* check:
+# it returns 200 even when the pipeline artifacts are absent and must never raise.
+# These are also exactly the paths an orchestrator polls in a tight loop, so their
+# request-log lines are routed to DEBUG (see Handler.log_message) to avoid flooding
+# the operational trail. The route and the quiet-logging set share this single
+# source of truth, so every polled path is one that answers 200 -- never a silent 404.
+HEALTH_PROBE_PATHS = frozenset(
+    {
+        "/health",
+        "/healthz",
+        "/_health",
+        "/health-check",
+        "/ready",
+        "/readyz",
+        "/ping",
+        "/alive",
+    }
 )
+
+
+@functools.lru_cache(maxsize=1)
+def _git_sha():
+    """Return the commit id for the health response, resolved once and cached.
+
+    Liveness, not readiness: this must never raise and must not touch the
+    tracker/config artifacts (a server that is up but has no data is still
+    healthy). Resolution order:
+      1. an operator-supplied ``GIT_SHA`` (set at image build time or by the host);
+      2. ``git rev-parse HEAD`` in the checkout;
+      3. ``"unknown"`` -- e.g. the frontend image, which copies the source without
+         ``.git``.
+    Cached so a tight probe loop never re-spawns git per request.
+    """
+    env_sha = os.environ.get("GIT_SHA")
+    if env_sha:
+        return env_sha
+    try:
+        # Fixed command, list argv, shell=False, no untrusted input: a safe,
+        # accepted finding under the DECISIONS #30 "annotate, don't broadly
+        # suppress" convention (cf. the B310 annotation in work_common.py).
+        proc = subprocess.run(  # nosec B603 B607
+            ["git", "rev-parse", "HEAD"],
+            cwd=SCRIPT_DIR,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        # git absent, not a checkout, or the call timed out: liveness still stands.
+        pass
+    return "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -717,14 +773,15 @@ class Handler(BaseHTTPRequestHandler):
         # The stdlib http.server request log is muted here (issue #91); route every
         # request through the module logger instead so the service leaves a levelled,
         # time-stamped trail. One bounded line per request: client + request line
-        # (method + path) + status + size + elapsed. Health/liveness probes are polled
-        # in a tight loop, so they go to DEBUG to avoid flooding the operational log.
+        # (method + path) + status + size + elapsed. Health/liveness probes (the
+        # HEALTH_PROBE_PATHS set, issue #90) are polled in a tight loop, so they go
+        # to DEBUG to avoid flooding the operational log.
         line = fmt % args
         path = urlparse(getattr(self, "path", "")).path
         start = getattr(self, "_req_start", None)
         elapsed = "" if start is None else f" {time.monotonic() - start:.2f}s"
         message = f"{self.address_string()} - {line}{elapsed}"
-        if path in QUIET_REQUEST_PATHS:
+        if path in HEALTH_PROBE_PATHS:
             log.debug(message)
         else:
             log.info(message)
@@ -819,6 +876,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in STATIC_ASSETS:
             self._send_file(os.path.join(SCRIPT_DIR, path.lstrip("/")), STATIC_ASSETS[path])
+            return
+
+        # Liveness probe (issue #90), answered before the /api/* block. Pure liveness:
+        # it must return 200 even when the tracker/config artifacts are absent, and it
+        # must never raise -- a 500 would read as "unhealthy" to an orchestrator.
+        # _git_sha() degrades to "unknown", so the body is always a 200 liveness answer.
+        if path in HEALTH_PROBE_PATHS:
+            self._send_json({"status": "ok", "version": _git_sha()})
             return
 
         if path == "/api/overview":
