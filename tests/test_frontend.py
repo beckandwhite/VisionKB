@@ -17,8 +17,10 @@ import sys
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -222,6 +224,230 @@ class TestHealthProbe(unittest.TestCase):
         ):
             frontend._git_sha.cache_clear()
             self.assertEqual(frontend._git_sha(), "unknown")
+
+
+class TestAccessControlHelpers(unittest.TestCase):
+    """Pure helpers for the issue #81 token gate + config hardening (no server)."""
+
+    def test_loopback_only_classification(self):
+        self.assertTrue(frontend._host_is_loopback_only("127.0.0.1"))
+        self.assertTrue(frontend._host_is_loopback_only("::1"))
+        self.assertTrue(frontend._host_is_loopback_only("localhost"))
+        self.assertTrue(frontend._host_is_loopback_only("127.5.5.5"))
+        # A non-loopback bind exposes the service, so it must require a secret.
+        self.assertFalse(frontend._host_is_loopback_only("0.0.0.0"))
+        self.assertFalse(frontend._host_is_loopback_only("::"))
+        self.assertFalse(frontend._host_is_loopback_only("192.168.1.5"))
+        self.assertFalse(frontend._host_is_loopback_only(""))
+        # A non-literal hostname is treated as exposed (fail closed), not loopback.
+        self.assertFalse(frontend._host_is_loopback_only("somehost"))
+
+    def test_ollama_base_loopback_and_lan_allowed(self):
+        for url in (
+            "http://127.0.0.1:11434",
+            "http://localhost:11434",
+            "http://192.168.1.50:11434",
+            "http://10.0.0.5:11434",
+            "http://host.docker.internal:11434",
+        ):
+            self.assertIsNone(frontend._validate_ollama_base(url), url)
+
+    def test_ollama_base_off_box_refused(self):
+        # A public endpoint or attacker hostname is a data-exfil channel (CWE-918).
+        for url in (
+            "http://attacker.example.com:11434",
+            "http://8.8.8.8:11434",
+            "ftp://127.0.0.1:11434",
+            "",
+        ):
+            self.assertIsNotNone(frontend._validate_ollama_base(url), url)
+
+    def test_source_dir_system_roots_refused(self):
+        self.assertIsNotNone(frontend._validate_source_dir(["/"]))
+        self.assertIsNotNone(frontend._validate_source_dir(["/etc"]))
+        self.assertIsNotNone(frontend._validate_source_dir(["/etc/passwd"]))
+        self.assertIsNone(frontend._validate_source_dir(["/Users/foo/screenshots"]))
+        self.assertIsNone(frontend._validate_source_dir(["~/screenshots"]))
+
+    def test_session_signature_stable_and_token_bound(self):
+        self.assertEqual(frontend._session_signature("tok"), frontend._session_signature("tok"))
+        self.assertNotEqual(
+            frontend._session_signature("tok"), frontend._session_signature("other")
+        )
+
+
+class TestRouteAuth(unittest.TestCase):
+    """The token gate on the data + write routes (issue #81)."""
+
+    def _start(self):
+        server = frontend.ThreadingHTTPServer(("127.0.0.1", 0), frontend.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_stop)
+        return server
+
+    def _status(self, server, path, token=None, method="GET", body=None, cookie=None):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_address[1]}{path}", method=method
+        )
+        if token is not None:
+            req.add_header("Authorization", f"Bearer {token}")
+        if cookie is not None:
+            req.add_header("Cookie", cookie)
+        if body is not None:
+            req.data = json.dumps(body).encode("utf-8")
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req) as resp:
+                return resp.status, resp.headers.get("Set-Cookie", "")
+        except urllib.error.HTTPError as err:
+            return err.code, ""
+
+    def _write_target(self):
+        name = None
+        with NamedTemporaryFile(suffix=".json", delete=False) as cfg:
+            cfg.write(json.dumps({"vision_model": "old"}).encode("utf-8"))
+            name = cfg.name
+        self.addCleanup(os.unlink, name)
+        return name
+
+    def test_health_and_shell_open_without_token(self):
+        server = self._start()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self._status(server, "/health")[0], 200)
+            self.assertEqual(self._status(server, "/")[0], 200)
+
+    def test_data_route_open_without_token(self):
+        server = self._start()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self._status(server, "/api/tags")[0], 200)
+
+    def test_data_route_gated_when_token_set(self):
+        server = self._start()
+        with mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True):
+            self.assertEqual(self._status(server, "/api/tags")[0], 401)
+            self.assertEqual(self._status(server, "/api/tags", token="s3cr3t")[0], 200)
+            self.assertEqual(self._status(server, "/api/tags", token="wrong")[0], 401)
+            self.assertEqual(self._status(server, "/thumb/x.jpg")[0], 401)
+
+    def test_shell_issues_session_cookie(self):
+        server = self._start()
+        with mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True):
+            _, set_cookie = self._status(server, "/")
+            self.assertIn("WEBUI_SESSION=", set_cookie)
+            # Reduce the Set-Cookie line to just the cookie pair sent on requests.
+            pair = set_cookie.split(";")[0]
+            # The signed cookie alone authorizes a subsequent data request ...
+            self.assertEqual(self._status(server, "/api/tags", cookie=pair)[0], 200)
+            # ... and a tampered signature is rejected.
+            self.assertEqual(self._status(server, "/api/tags", cookie=pair + "deadbeef")[0], 401)
+
+    def test_write_disabled_without_token(self):
+        # The core of the issue: a bare (loopback) start cannot be reconfigured.
+        server = self._start()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                self._status(server, "/api/config", method="POST", body={"vision_model": "x"})[0],
+                401,
+            )
+
+    def test_write_gated_by_token(self):
+        cfg = self._write_target()
+        server = self._start()
+        with (
+            mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True),
+            mock.patch.object(frontend, "CONFIG_PATH", cfg),
+        ):
+            self.assertEqual(
+                self._status(server, "/api/config", method="POST", body={"vision_model": "x"})[0],
+                401,
+            )
+            self.assertEqual(
+                self._status(
+                    server, "/api/config", method="POST", body={"vision_model": "x"}, token="nope"
+                )[0],
+                401,
+            )
+            status, _ = self._status(
+                server, "/api/config", method="POST", body={"vision_model": "new"}, token="s3cr3t"
+            )
+            self.assertEqual(status, 200)
+            with open(cfg, encoding="utf-8") as fh:
+                self.assertEqual(json.loads(fh.read())["vision_model"], "new")
+
+    def test_write_rejects_offbox_ollama_base(self):
+        # SSRF guard: even an authenticated write cannot redirect the pipeline off-box.
+        cfg = self._write_target()
+        server = self._start()
+        with (
+            mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True),
+            mock.patch.object(frontend, "CONFIG_PATH", cfg),
+        ):
+            status, _ = self._status(
+                server,
+                "/api/config",
+                method="POST",
+                body={"ollama_base": "http://attacker.example.com:11434"},
+                token="s3cr3t",
+            )
+            self.assertEqual(status, 400)
+
+    def test_write_rejects_system_source_dir(self):
+        cfg = self._write_target()
+        server = self._start()
+        with (
+            mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True),
+            mock.patch.object(frontend, "CONFIG_PATH", cfg),
+        ):
+            status, _ = self._status(
+                server, "/api/config", method="POST", body={"source_dir": ["/etc"]}, token="s3cr3t"
+            )
+            self.assertEqual(status, 400)
+
+
+class TestBindPolicy(unittest.TestCase):
+    """main() refuses a non-loopback bind without a shared secret (issue #81)."""
+
+    def _run_main(self, host, with_token):
+        config = {
+            "tracker_path": "tracker.json",
+            "annotations_path": "annotations.jsonl",
+            "exports_dir": Path("/tmp/visionkb-bindpolicy-exports"),
+            "thumbnails_dir": "thumbs",
+        }
+        resolve = mock.patch.object(
+            frontend.config_loader, "resolve_environment", return_value=("e", config)
+        )
+        config_path = mock.patch.object(
+            frontend.config_loader,
+            "config_path_for",
+            return_value="/tmp/visionkb-bindpolicy/config.json",
+        )
+        server = mock.patch.object(frontend, "ThreadingHTTPServer", mock.MagicMock())
+        argv = mock.patch("sys.argv", ["frontend.py", "--host", host])
+        env = {"WEBUI_TOKEN": "s3cr3t"} if with_token else {}
+        with resolve, config_path, server, argv, mock.patch.dict(os.environ, env, clear=True):
+            try:
+                frontend.main()
+                return None  # started without a SystemExit
+            except SystemExit as exc:
+                return exc.code
+
+    def test_non_loopback_refused_without_token(self):
+        self.assertEqual(self._run_main("0.0.0.0", with_token=False), 2)
+        self.assertEqual(self._run_main("::", with_token=False), 2)
+
+    def test_non_loopback_allowed_with_token(self):
+        self.assertIsNone(self._run_main("0.0.0.0", with_token=True))
+
+    def test_loopback_allowed_without_token(self):
+        self.assertIsNone(self._run_main("127.0.0.1", with_token=False))
 
 
 if __name__ == "__main__":

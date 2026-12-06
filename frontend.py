@@ -5,8 +5,22 @@ WebUI backend for the screenshot knowledgebase (stdlib only, Python 3.11-safe).
 Serves a single-page viewer over the pipeline artifacts. All source files are
 re-parsed *fresh per request* so the UI tracks a live pipeline run without a
 restart. Primarily read-only; the single write route (POST /api/config) saves
-editable config fields to the resolved config.json (localhost-only, no auth;
-restart required to apply changes).
+editable config fields to the resolved config.json (restart required to apply
+changes).
+
+Access control (issue #81, CWE-306 + CWE-918): the service serves screenshot-
+derived personal data (captions, OCR, entities, full-res image bytes) and a
+config-write surface that can redirect the vision pipeline (SSRF/data exfil).
+A shared secret gates the data and write routes:
+  * WEBUI_TOKEN is the operator's shared secret (from the environment).
+  * When set, every /api/* and /thumb/* route -- and POST /api/config -- requires
+    a matching credential: an ``Authorization: Bearer <token>`` header OR a
+    signed ``WEBUI_SESSION`` cookie (hmac-sha256 over the token, stdlib only).
+  * When unset, the service is loopback-only by construction (main() refuses a
+    non-loopback bind) and the write surface is disabled (POST /api/config -> 401),
+    so a bare start can neither be exposed nor reconfigured.
+Health/liveness probes stay unauthenticated in every case (an orchestrator must
+be able to poll them; a 401 would read as "unhealthy").
 
 Telemetry and per-file progress now live in the shared tracker (_tracker.json);
 this server reconstructs telemetry rows from it via tracker.telemetry_from_tracker().
@@ -38,6 +52,9 @@ Usage:
 import argparse
 import contextlib
 import functools
+import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -76,6 +93,44 @@ TIMELINE_DEFAULT_LIMIT = 150
 TIMELINE_WINDOW_DEFAULT = 50
 TIMELINE_WINDOWS = (50, 100, 150, 200)
 MAX_POST_BODY = 65536  # 64 KB — ample for a config JSON
+
+# ---------------------------------------------------------------------------
+# Access control (issue #81): a shared-secret gate for the data + write routes.
+# The runtime stays stdlib-only (DECISIONS #35), so the session cookie is an
+# hmac-sha256 signature over the token rather than a third-party crypto lib.
+# The secret itself is read from the WEBUI_TOKEN environment variable (see
+# _active_token); no secret string is stored in this module.
+# ---------------------------------------------------------------------------
+SESSION_COOKIE_NAME = "WEBUI_SESSION"
+SESSION_SALT = b"visionkb-webui-session-v1"
+
+# SSRF / data-exfil defense (CWE-918): ollama_base is the endpoint the vision
+# pipeline base64-ships every image to on its next run, so a reconfigured value
+# is an exfiltration channel. Restrict it to loopback / private-LAN / link-local
+# and the documented Docker host; anything else (e.g. a public endpoint) is refused.
+_ALLOWED_OLLAMA_HOSTS = frozenset({"localhost", "host.docker.internal", "host"})
+
+# source_dir is the folder the pipeline reads screenshots from. A reconfigured
+# value could point it at arbitrary folders, so refuse the filesystem root and the
+# system-critical trees (the guard is OS-agnostic: on non-Unix platforms the
+# Unix-only names simply never match, so no legitimate path is rejected).
+_FORBIDDEN_SOURCE_ROOTS = frozenset(
+    {
+        os.sep,
+        os.sep + "etc",
+        os.sep + "usr",
+        os.sep + "bin",
+        os.sep + "sbin",
+        os.sep + "System",
+        os.sep + "Library",
+        os.sep + "private",
+        os.sep + "var",
+        os.sep + "boot",
+        os.sep + "proc",
+        os.sep + "sys",
+        os.sep + "dev",
+    }
+)
 
 # Operational logger for the service itself. The stdlib http.server request log is
 # muted by default (see Handler.log_message below); we un-mute it here and route the
@@ -762,6 +817,98 @@ STATIC_ASSETS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Access control (issue #81): the shared-secret gate + config hardening.
+# ---------------------------------------------------------------------------
+
+
+def _active_token():
+    """The configured shared secret, or ``None`` when an unauthenticated start is allowed.
+
+    Read from the ``WEBUI_TOKEN`` environment variable (stable for the run; a
+    restart re-reads it). An empty string is treated as unset, which disables the
+    write surface and permits a loopback-only bind.
+    """
+    return os.environ.get("WEBUI_TOKEN") or None
+
+
+def _session_signature(token):
+    """Constant-time-safe hmac-sha256 signature used for the session cookie."""
+    return hmac.new(token.encode("utf-8"), SESSION_SALT, hashlib.sha256).hexdigest()
+
+
+def _host_is_loopback_only(host):
+    """True when binding ``host`` reaches only the local machine.
+
+    A non-loopback bind (a bind-all sentinel, a specific remote IP, or any
+    non-literal hostname) exposes the service on the network and therefore
+    requires a shared secret -- see the bind policy in ``main()``. Non-literal
+    hostnames are treated as exposed (fail closed) rather than loopback. Bind-all
+    sentinels are not loopback (``ipaddress`` classifies them as such), so they
+    fall through to the ``False`` path.
+    """
+    h = (host or "").strip().lower()
+    if h in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_ollama_base(value):
+    """Return an error string if ``value`` is not a loopback/LAN Ollama URL, else ``None``.
+
+    ``ollama_base`` is the endpoint the vision pipeline POSTs every (base64) image
+    to on its next run, so a malicious value is a data-exfiltration channel
+    (CWE-918). Only loopback, private-LAN, link-local, and the documented Docker
+    host are permitted; a public endpoint or unresolvable hostname is refused.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return "ollama_base must be a non-empty URL string"
+    try:
+        parsed = urlparse(value)
+    except (ValueError, TypeError):
+        return "ollama_base is not a valid URL"
+    if parsed.scheme not in ("http", "https"):
+        return "ollama_base must be an http(s) URL"
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return "ollama_base must include a host"
+    if host in _ALLOWED_OLLAMA_HOSTS:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return f"ollama_base host {host!r} is not in the loopback/LAN allowlist"
+    if ip.is_loopback or ip.is_private or ip.is_link_local:
+        return None
+    return f"ollama_base host {host!r} is not in the loopback/LAN allowlist"
+
+
+def _validate_source_dir(paths):
+    """Return an error string if any ``source_dir`` entry is out of bounds, else ``None``.
+
+    A reconfigured ``source_dir`` could point the pipeline at arbitrary folders, so
+    refuse the filesystem root and the system-critical trees. The check is OS-
+    agnostic: the forbidden names are the platform's own top-level system trees, so
+    a legitimate operator data path (``~/screenshots``, ``/data/...``) is never
+    rejected.
+    """
+    if not isinstance(paths, list):
+        return "source_dir must be a list of strings"
+    for p in paths:
+        if not isinstance(p, str) or not p.strip():
+            return "source_dir entries must be non-empty strings"
+        abspath = os.path.abspath(os.path.expanduser(p))
+        if abspath == os.sep:
+            return "source_dir must not be the filesystem root"
+        top = abspath.split(os.sep, 2)[1] if len(abspath.split(os.sep, 2)) > 1 else ""
+        if top and os.path.join(os.sep, top) in _FORBIDDEN_SOURCE_ROOTS:
+            return f"source_dir entry {p!r} is out of bounds (system-critical root)"
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         # Stamp the request start so the single per-request log line can report
@@ -794,7 +941,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_file(self, path, content_type=None):
+    def _send_unauthorized(self):
+        """401 with a WWW-Authenticate challenge, mirroring _send_json's framing."""
+        body = json.dumps({"error": "unauthorized"}).encode("utf-8")
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Bearer realm="visionkb-webui"')
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_file(self, path, content_type=None, session_cookie=None):
         try:
             with open(path, "rb") as fh:
                 data = fh.read()
@@ -806,13 +963,72 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        if session_cookie:
+            self.send_header("Set-Cookie", session_cookie)
         self.end_headers()
         self.wfile.write(data)
+
+    # --- access control (issue #81) ---------------------------------------
+    def _presented_bearer(self):
+        """The bearer token from the Authorization header, if present."""
+        auth = self.headers.get("Authorization", "")
+        if auth[:7].lower() == "bearer ":
+            return auth[7:].strip() or None
+        return None
+
+    def _presented_session_sig(self):
+        """The WEBUI_SESSION cookie value (an hmac signature), if present."""
+        cookie = self.headers.get("Cookie", "")
+        prefix = SESSION_COOKIE_NAME + "="
+        for part in cookie.split(";"):
+            part = part.strip()
+            if part.startswith(prefix):
+                return part[len(prefix) :] or None
+        return None
+
+    def _is_authorized(self, token):
+        """Constant-time check that the request presents the token (bearer or cookie)."""
+        expected = _session_signature(token)
+        bearer = self._presented_bearer()
+        if bearer is not None and hmac.compare_digest(bearer, token):
+            return True
+        sig = self._presented_session_sig()
+        return sig is not None and hmac.compare_digest(sig, expected)
+
+    def _authorized(self):
+        """Whether a *read* route may be served. Open when no secret is configured
+        (the bind policy then guarantees loopback-only); gated when one is."""
+        token = _active_token()
+        return True if not token else self._is_authorized(token)
+
+    def _write_authorized(self):
+        """Whether the write surface may be served. Disabled (401) when no secret is
+        configured, so a bare start can never be reconfigured."""
+        token = _active_token()
+        if not token:
+            return False
+        return self._is_authorized(token)
+
+    def _session_cookie(self):
+        """A signed Set-Cookie value so a browser session can reach the gated data
+        routes; issued only when a secret is configured. Returns None otherwise."""
+        token = _active_token()
+        if not token:
+            return None
+        return (
+            f"{SESSION_COOKIE_NAME}={_session_signature(token)}; HttpOnly; SameSite=Strict; Path=/"
+        )
 
     def do_POST(self):
         parsed = urlparse(self.path)
         if parsed.path != "/api/config":
             self._send_json({"error": "unknown route"}, 404)
+            return
+        # The write surface is ALWAYS gated: with a secret it requires a valid
+        # credential; without one it is disabled (401), so a bare loopback start
+        # can never be reconfigured -- the unauthenticated-write core of issue #81.
+        if not self._write_authorized():
+            self._send_unauthorized()
             return
         try:
             n = int(self.headers.get("Content-Length", 0))
@@ -853,6 +1069,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"field {key} must be a list of strings"}, 400)
                 return
 
+        # Config hardening (issue #81, CWE-918): even for an authenticated write,
+        # refuse values that would redirect the pipeline off-box (SSRF/data exfil)
+        # or point it at arbitrary folders.
+        if "ollama_base" in data:
+            err = _validate_ollama_base(data["ollama_base"])
+            if err:
+                self._send_json({"error": err}, 400)
+                return
+        if "source_dir" in data:
+            err = _validate_source_dir(data["source_dir"])
+            if err:
+                self._send_json({"error": err}, 400)
+                return
+
         cfg_path = Path(CONFIG_PATH)
         try:
             with open(cfg_path, encoding="utf-8") as fh:
@@ -871,19 +1101,38 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = parse_qs(parsed.query)
 
+        # Liveness probe (issue #90), answered first and ALWAYS unauthenticated: an
+        # orchestrator must be able to poll it without a token (a 401 would read as
+        # "unhealthy"). Pure liveness: it must return 200 even when the tracker/config
+        # artifacts are absent and must never raise -- a 500 reads as "unhealthy".
+        # _git_sha() degrades to "unknown", so the body is always a 200 liveness answer.
+        if path in HEALTH_PROBE_PATHS:
+            self._send_json({"status": "ok", "version": _git_sha()})
+            return
+
+        # The app shell and its static assets carry no pipeline data, so they stay
+        # open (a browser can load the UI even when the data routes are gated); a
+        # signed session cookie (when a secret is configured) then lets the browser's
+        # subsequent data requests pass the gate below.
         if path in ("/", "/index.html"):
-            self._send_file(os.path.join(SCRIPT_DIR, "index.html"), "text/html; charset=utf-8")
+            self._send_file(
+                os.path.join(SCRIPT_DIR, "index.html"),
+                "text/html; charset=utf-8",
+                self._session_cookie(),
+            )
             return
         if path in STATIC_ASSETS:
             self._send_file(os.path.join(SCRIPT_DIR, path.lstrip("/")), STATIC_ASSETS[path])
             return
 
-        # Liveness probe (issue #90), answered before the /api/* block. Pure liveness:
-        # it must return 200 even when the tracker/config artifacts are absent, and it
-        # must never raise -- a 500 would read as "unhealthy" to an orchestrator.
-        # _git_sha() degrades to "unknown", so the body is always a 200 liveness answer.
-        if path in HEALTH_PROBE_PATHS:
-            self._send_json({"status": "ok", "version": _git_sha()})
+        # Data routes -- /api/* and /thumb/* -- serve pipeline outputs (captions, OCR,
+        # entities, and full-res image bytes). Gate them behind the shared secret when
+        # one is configured (CWE-306 defense-in-depth). Without a secret the bind
+        # policy in main() guarantees a loopback-only bind, so local reads stay open
+        # (the bare `python3 frontend.py` path).
+        is_data_route = path.startswith("/api/") or path.startswith("/thumb/")
+        if is_data_route and not self._authorized():
+            self._send_unauthorized()
             return
 
         if path == "/api/overview":
@@ -1013,6 +1262,28 @@ def main():
     # Configure the service's operational logger first, so the startup banner and
     # every request below are levelled and time-stamped. `logging` is stdlib.
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    # Bind policy (issue #81, CWE-306): a non-loopback bind exposes the service on
+    # the network, so it requires a shared secret. Without one we refuse to start
+    # rather than silently expose screenshot-derived data on every interface.
+    token = _active_token()
+    if not _host_is_loopback_only(args.host) and not token:
+        parser.error(
+            f"refusing to bind the non-loopback interface '{args.host}' without a shared "
+            "secret. Set WEBUI_TOKEN to expose the WebUI on all interfaces, or bind to "
+            "127.0.0.1 for local-only use."
+        )
+    if token:
+        log.info(
+            "Authentication enabled: /api/*, /thumb/* and POST /api/config require "
+            "WEBUI_TOKEN (bearer or session cookie)"
+        )
+    else:
+        log.info(
+            "Authentication disabled: loopback-only start; the POST /api/config write "
+            "surface is disabled"
+        )
+
     try:
         CURRENT_ENV, config = config_loader.resolve_environment(args.env, auto_bootstrap=False)
         ENV_CONFIG = config
