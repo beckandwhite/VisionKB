@@ -22,6 +22,11 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status==200 else 1)"]
 
-# --host 0.0.0.0 so the port mapping in docker-compose is reachable from the host
-# (the module's default 127.0.0.1 would not be).
+# Bind 0.0.0.0 *inside* the container so the compose host mapping can reach it.
+# That is a non-loopback bind, so (issue #81) the WebUI now refuses to start
+# without a shared secret: it reads WEBUI_TOKEN from the environment and gates
+# every /api/* and /thumb/* route plus POST /api/config behind it. The host-side
+# mapping in docker-compose.yml is loopback-only (127.0.0.1:8000) by default, so
+# even the token-gated service is not reachable off-box unless the operator
+# opts in. Set WEBUI_TOKEN (see docker-compose.yml) or the container fails to start.
 CMD ["python", "frontend.py", "--host", "0.0.0.0", "--port", "8000"]
