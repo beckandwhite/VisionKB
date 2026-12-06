@@ -10,7 +10,9 @@ port for the per-request test, and the banner is exercised by running main() wit
 server and config resolution mocked.
 """
 
+import json
 import logging
+import os
 import sys
 import threading
 import time
@@ -134,6 +136,92 @@ class TestStartupBanner(unittest.TestCase):
         finally:
             frontend.log.setLevel(old_level)
             frontend.log.removeHandler(cap)
+
+
+class TestHealthProbe(unittest.TestCase):
+    """The /health liveness route (issue #90).
+
+    A server that is up but has no tracker/config data is still *healthy*, so the
+    route must answer 200 even when the pipeline artifacts are absent and must
+    never raise (a 500 would read as "unhealthy" to an orchestrator). A real
+    ThreadingHTTPServer is bound to an ephemeral port, mirroring the existing
+    per-request test above.
+    """
+
+    def _start_server(self):
+        server = frontend.ThreadingHTTPServer(("127.0.0.1", 0), frontend.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _stop():
+            # Stop accepting, close the socket, then rejoin the worker thread.
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_stop)
+        return server
+
+    def _get(self, server, path):
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}{path}") as resp:
+            status = resp.status
+            body = json.loads(resp.read())
+        return status, body
+
+    def test_health_route_returns_200_ok_with_version(self):
+        server = self._start_server()
+        frontend._git_sha.cache_clear()
+        status, body = self._get(server, "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ok")
+        self.assertIsInstance(body.get("version"), str)
+        self.assertTrue(body["version"])
+
+    def test_all_probe_paths_answer_200(self):
+        server = self._start_server()
+        for path in frontend.HEALTH_PROBE_PATHS:
+            status, body = self._get(server, path)
+            self.assertEqual(status, 200, path)
+            self.assertEqual(body["status"], "ok", path)
+
+    def test_health_route_does_not_require_artifacts(self):
+        # Pure liveness: a missing tracker/config (and their resolved paths) must
+        # not 500 the probe -- the route never touches them.
+        server = self._start_server()
+        with (
+            mock.patch.object(frontend, "ENV_CONFIG", None),
+            mock.patch.object(frontend, "TRACKER_PATH", None),
+            mock.patch.object(frontend, "CONFIG_PATH", None),
+        ):
+            status, body = self._get(server, "/health")
+        self.assertEqual(status, 200, "a missing artifact must not 500 the probe")
+        self.assertEqual(body["status"], "ok")
+
+    def test_health_route_never_raises_when_version_unavailable(self):
+        # git unreachable must degrade the body to version "unknown", not a 500.
+        server = self._start_server()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(frontend.subprocess, "run", side_effect=OSError("no git")),
+        ):
+            frontend._git_sha.cache_clear()
+            status, body = self._get(server, "/health")
+        self.assertEqual(status, 200, "a version-resolution failure must not 500 the probe")
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["version"], "unknown")
+
+    def test_git_sha_prefers_env_over_git(self):
+        with mock.patch.dict(os.environ, {"GIT_SHA": "deadbeef123"}, clear=True):
+            frontend._git_sha.cache_clear()
+            self.assertEqual(frontend._git_sha(), "deadbeef123")
+
+    def test_git_sha_degrades_to_unknown_without_git(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(frontend.subprocess, "run", side_effect=OSError("no git")),
+        ):
+            frontend._git_sha.cache_clear()
+            self.assertEqual(frontend._git_sha(), "unknown")
 
 
 if __name__ == "__main__":
