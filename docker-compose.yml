@@ -20,8 +20,19 @@ services:
       dockerfile: Dockerfile.frontend
     volumes:
       - ./workspace:/app/.workspace:ro
+    # Loopback-only by default (issue #81): the WebUI serves screenshot-derived
+    # personal data, so it is NOT published on 0.0.0.0. Reach it from the host at
+    # http://127.0.0.1:8000 only. To expose it on another interface, set
+    # WEBUI_PUBLISH=0.0.0.0:8000 in a .env file AND a WEBUI_TOKEN below -- the
+    # server refuses a non-loopback bind without a shared secret, so a network-
+    # reachable start always requires the token.
     ports:
-      - "8000:8000"
+      - "${WEBUI_PUBLISH:-127.0.0.1:8000}"
+    environment:
+      # The shared secret that gates every /api/* and /thumb/* route plus
+      # POST /api/config. Generate one with `openssl rand -hex 32` and pass it in
+      # a .env file (never commit it); without it the container fails to start.
+      - WEBUI_TOKEN=${WEBUI_TOKEN:-}
     depends_on:
       - backend
     # Liveness probe (issue #90). A pure liveness check that answers 200 even with
