@@ -16,10 +16,11 @@ Stdlib-only and Python 3.11-safe.
 """
 
 import hashlib
-import io_util
 import json
 import os
 from datetime import datetime, timezone
+
+import io_util
 
 UTC = timezone.utc
 

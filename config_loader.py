@@ -1,9 +1,10 @@
-import io_util
 import json
 import os
 import sys
 from pathlib import Path
 from typing import Any
+
+import io_util
 
 BASE_DIR = Path(__file__).resolve().parent
 WORKSPACE_DIR = BASE_DIR / ".workspace"
