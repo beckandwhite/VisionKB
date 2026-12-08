@@ -8,12 +8,12 @@ selected environment's ``duplicatefinder.jsonl`` without changing the tracker.
 
 import argparse
 import hashlib
-import io_util
 import os
 import uuid
 from datetime import UTC, datetime
 
 import config_loader
+import io_util
 import tracker
 
 
