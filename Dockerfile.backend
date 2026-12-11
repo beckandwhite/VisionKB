@@ -1,6 +1,6 @@
 # Backend pipeline container (issue #14). Ollama stays external; the pipeline
 # reaches it via OLLAMA_BASE_URL (see docker-compose.yml).
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 
