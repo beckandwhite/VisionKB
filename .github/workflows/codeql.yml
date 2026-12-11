@@ -32,12 +32,12 @@ jobs:
         with:
           persist-credentials: false
       - name: init codeql
-        uses: github/codeql-action/init@3306ba4df796b6b5059316f3af8bdea1e2138c9b # v3
+        uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
         with:
           languages: ${{ matrix.language }}
       - name: autobuild
-        uses: github/codeql-action/autobuild@3306ba4df796b6b5059316f3af8bdea1e2138c9b # v3
+        uses: github/codeql-action/autobuild@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
       - name: analyze
-        uses: github/codeql-action/analyze@3306ba4df796b6b5059316f3af8bdea1e2138c9b # v3
+        uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
         with:
           category: "/language:${{ matrix.language }}"
