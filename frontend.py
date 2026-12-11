@@ -42,6 +42,10 @@ Endpoints:
     GET /api/telemetry            -> reconstructed telemetry rows (from the tracker)
     GET /api/logs                  -> error tasks newest-first
                                      {filename, work_name, last_error, last_error_at}
+    GET /metrics                   -> Prometheus text-exposition (issue #92): a
+                                      per-route http_request_duration_seconds
+                                      histogram + a per-work tasks_failed_total
+                                      counter. Unauthenticated; never raises.
     GET /thumb/<file>             -> 320px thumbnail; ?original=1 -> full-res original
 
 Usage:
@@ -62,6 +66,7 @@ import mimetypes
 import os
 import subprocess  # nosec B404
 import sys
+import threading
 import time
 import webbrowser
 from datetime import datetime, timedelta, timezone
@@ -158,6 +163,156 @@ HEALTH_PROBE_PATHS = frozenset(
         "/alive",
     }
 )
+
+# ---------------------------------------------------------------------------
+# Minimal metrics surface (issue #92).
+#
+# The pipeline already records per-task timing + error counts in _tracker.json
+# (surfaced via GET /api/telemetry and GET /api/logs), but nothing is exposed in a
+# *standard, scrapable* form. To complete the health (#90) + logs (#91) + metrics
+# (#92) observability trio without taking on a metrics library -- the runtime stays
+# stdlib-only per DECISIONS #35 / #33 -- this exposes a tiny GET /metrics
+# text-exposition endpoint (Prometheus format) carrying exactly the two series the
+# issue asks for:
+#   * http_request_duration_seconds -- a per-route histogram accumulated in process.
+#     This is the one signal the tracker does NOT carry: per-request latency, as
+#     distinct from per-task latency.
+#   * tasks_failed_total -- a counter derived from the tracker's "error"-status
+#     tasks (the durable failed-task tally load_logs() surfaces).
+# The surface must *never* raise and must degrade to an empty failed-task series
+# when the tracker is absent, so a scrape never reads 500 (an orchestrator would
+# read a 500 as "down"). It is unauthenticated, like the health probes, so a
+# scraper can reach it without a token.
+# ---------------------------------------------------------------------------
+METRICS_PATH = "/metrics"
+
+# Standard Prometheus histogram boundaries (seconds), ascending; +Inf is emitted
+# separately as the unbounded bucket.
+METRICS_HISTOGRAM_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+
+# The ThreadingHTTPServer serves each request on its own thread, so the in-process
+# histogram is guarded by a lock.
+_metrics_lock = threading.Lock()
+# route -> {"sum": float, "count": int, "buckets": [cumulative count per boundary]}
+_request_histogram = {}
+
+
+def _route_label(raw_path):
+    """A bounded, stable route label for the request-duration histogram.
+
+    Fixed API/shell routes are labelled as-is, but the /thumb/ route carries a
+    per-file tail that would blow up label cardinality, so it collapses to its
+    /thumb/ prefix. A blank or malformed target collapses to "-" so a bad request
+    still lands in a bounded label rather than escaping the series.
+    """
+    if not raw_path:
+        return "-"
+    path = str(raw_path).split("?", 1)[0]
+    if path.startswith("/thumb/"):
+        return "/thumb/"
+    return path or "-"
+
+
+def _metric_label(value):
+    """Escape a label value for the Prometheus text format (no injection)."""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+
+def record_request_duration(route, seconds):
+    """Accumulate one request-duration observation into the per-route histogram.
+
+    Thread-safe. A non-finite or negative duration is ignored so a clock skew or a
+    bad read can never poison the series.
+    """
+    if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
+        return
+    with _metrics_lock:
+        entry = _request_histogram.get(route)
+        if entry is None:
+            entry = {"sum": 0.0, "count": 0, "buckets": [0] * len(METRICS_HISTOGRAM_BUCKETS)}
+            _request_histogram[route] = entry
+        entry["sum"] += float(seconds)
+        entry["count"] += 1
+        for i, boundary in enumerate(METRICS_HISTOGRAM_BUCKETS):
+            if seconds <= boundary:
+                entry["buckets"][i] += 1
+            else:
+                break
+
+
+def count_failed_tasks(tasks):
+    """Tally failed tasks by work_name from the tracker's task map.
+
+    A task counts as failed when its status is ``"error"`` -- the state
+    :func:`tracker.fail_task` sets -- which is exactly the view ``load_logs``
+    surfaces. An absent or empty tracker yields an empty mapping (the empty-series
+    degradation the issue requires), never an error; non-dict task values are
+    skipped defensively.
+    """
+    counts = {}
+    for task in tasks.values():
+        if not isinstance(task, dict) or task.get("status") != "error":
+            continue
+        work = task.get("work_name") or "unknown"
+        counts[work] = counts.get(work, 0) + 1
+    return counts
+
+
+def _fmt_le(boundary):
+    """Format a finite histogram boundary for the ``le`` label (e.g. 1.0 -> "1")."""
+    return f"{boundary:g}"
+
+
+def render_metrics(tasks=None):
+    """Render the metrics surface as Prometheus text-exposition bytes.
+
+    Emits the two series the issue requires -- a per-route
+    ``http_request_duration_seconds`` histogram and a per-work ``tasks_failed_total``
+    counter -- in the Prometheus text format, so any scraper can collect them.
+
+    ``tasks`` is the tracker's task map (a test may pass a fixed one); when omitted
+    the live tracker is read via :func:`load_tracker`. The surface must *never*
+    raise: a failure reading the tracker degrades the failed-task series to empty
+    (the "empty series on tracker absence" the issue requires), while the in-process
+    request-duration histogram is emitted regardless.
+    """
+    lines = [
+        "# HELP http_request_duration_seconds Request-handling duration (seconds), by route.",
+        "# TYPE http_request_duration_seconds histogram",
+    ]
+    with _metrics_lock:
+        snapshot = {
+            route: dict(entry, buckets=list(entry["buckets"]))
+            for route, entry in _request_histogram.items()
+        }
+    for route in sorted(snapshot):
+        entry = snapshot[route]
+        label = _metric_label(route)
+        for boundary, count in zip(METRICS_HISTOGRAM_BUCKETS, entry["buckets"]):
+            lines.append(
+                f'http_request_duration_seconds_bucket{{le="{_fmt_le(boundary)}",'
+                f'route="{label}"}} {count}'
+            )
+        total = entry["count"]
+        lines.append(f'http_request_duration_seconds_bucket{{le="Inf",route="{label}"}} {total}')
+        lines.append(f'http_request_duration_seconds_sum{{route="{label}"}} {entry["sum"]:g}')
+        lines.append(f'http_request_duration_seconds_count{{route="{label}"}} {total}')
+
+    lines.append("# HELP tasks_failed_total Tasks currently in the 'error' state, by work.")
+    lines.append("# TYPE tasks_failed_total counter")
+    failed = {}
+    try:
+        if tasks is None:
+            _, tasks, _ = load_tracker()
+        failed = count_failed_tasks(tasks or {})
+    except Exception:  # the metrics surface must never raise; see the docstring
+        # A tracker-read failure (e.g. an uninitialised path) degrades the failed-task
+        # series to empty rather than 500ing the scrape.
+        log.debug("metrics: failed-task series degraded to empty", exc_info=True)
+    for work in sorted(failed):
+        lines.append(f'tasks_failed_total{{work="{work}"}} {failed[work]}')
+
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 @functools.lru_cache(maxsize=1)
@@ -914,21 +1069,34 @@ class Handler(BaseHTTPRequestHandler):
         # Stamp the request start so the single per-request log line can report
         # latency; the stdlib handle() loop calls this once per request.
         self._req_start = time.monotonic()
-        return super().handle_one_request()
+        # Observe this request's route + wall-clock duration for the metrics surface
+        # (issue #92). The finally records even when the request ends the connection
+        # (a 400, a keep-alive close, ...); a metrics failure must never break request
+        # handling, so the observation is fully isolated.
+        try:
+            return super().handle_one_request()
+        finally:
+            # The observation is fully isolated: a metrics failure must never break
+            # request handling, so it is suppressed entirely.
+            with contextlib.suppress(Exception):
+                record_request_duration(
+                    _route_label(getattr(self, "path", "")), time.monotonic() - self._req_start
+                )
 
     def log_message(self, fmt, *args):
         # The stdlib http.server request log is muted here (issue #91); route every
         # request through the module logger instead so the service leaves a levelled,
         # time-stamped trail. One bounded line per request: client + request line
         # (method + path) + status + size + elapsed. Health/liveness probes (the
-        # HEALTH_PROBE_PATHS set, issue #90) are polled in a tight loop, so they go
-        # to DEBUG to avoid flooding the operational log.
+        # HEALTH_PROBE_PATHS set, issue #90) and the metrics scrape endpoint
+        # (METRICS_PATH, issue #92) are polled in a tight loop, so they go to DEBUG
+        # to avoid flooding the operational log -- every such path answers 200.
         line = fmt % args
         path = urlparse(getattr(self, "path", "")).path
         start = getattr(self, "_req_start", None)
         elapsed = "" if start is None else f" {time.monotonic() - start:.2f}s"
         message = f"{self.address_string()} - {line}{elapsed}"
-        if path in HEALTH_PROBE_PATHS:
+        if path in HEALTH_PROBE_PATHS or path == METRICS_PATH:
             log.debug(message)
         else:
             log.info(message)
@@ -967,6 +1135,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", session_cookie)
         self.end_headers()
         self.wfile.write(data)
+
+    def _send_metrics(self):
+        """Emit the Prometheus text-exposition body (issue #92); never raises.
+
+        ``render_metrics`` degrades the failed-task series to empty on a tracker
+        read failure, so this is a pure 200 -- a scrape never reads 500.
+        """
+        body = render_metrics()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     # --- access control (issue #81) ---------------------------------------
     def _presented_bearer(self):
@@ -1108,6 +1289,17 @@ class Handler(BaseHTTPRequestHandler):
         # _git_sha() degrades to "unknown", so the body is always a 200 liveness answer.
         if path in HEALTH_PROBE_PATHS:
             self._send_json({"status": "ok", "version": _git_sha()})
+            return
+
+        # Operational scrape endpoint (issue #92): a minimal, stdlib-only Prometheus
+        # text-exposition. Like the health probes it stays unauthenticated -- a
+        # scraper must reach it without a token (a 401 would read as "unscrapable")
+        # -- and, like them, it is routed to DEBUG (see log_message) so a tight scrape
+        # loop never floods the operational log. It never raises and degrades to an
+        # empty failed-task series when the tracker is absent, so a scrape never
+        # reads 500 (which an orchestrator would read as "down").
+        if path == METRICS_PATH:
+            self._send_metrics()
             return
 
         # The app shell and its static assets carry no pipeline data, so they stay

@@ -1,13 +1,19 @@
-"""Operational-logging tests for frontend.py (issue #91).
+"""Operational-surface tests for frontend.py (issues #90/#91/#92).
 
 The service must leave a levelled, time-stamped operational trail:
   * the request handler emits one bounded line per request (method + path + status);
   * health/liveness probes are routed to DEBUG so a tight poller never floods the log;
   * the startup banner is emitted via the logger, not `print`.
 
+It must also expose a standard, scrapable metrics surface (issue #92): a
+`GET /metrics` Prometheus text-exposition carrying a per-route request-duration
+histogram and a per-work failed-task counter. Like the health probes it is
+unauthenticated (a scraper must reach it), routed to DEBUG, and never raises --
+degrading to an empty failed-task series when the tracker is absent.
+
 No Ollama or network dependency: a real ThreadingHTTPServer is bound to an ephemeral
-port for the per-request test, and the banner is exercised by running main() with the
-server and config resolution mocked.
+port for the per-request tests, and the banner is exercised by running main() with
+the server and config resolution mocked.
 """
 
 import json
@@ -224,6 +230,143 @@ class TestHealthProbe(unittest.TestCase):
         ):
             frontend._git_sha.cache_clear()
             self.assertEqual(frontend._git_sha(), "unknown")
+
+
+class TestMetricsSurface(unittest.TestCase):
+    """The /metrics scrape endpoint + its two series (issue #92).
+
+    A minimal, stdlib-only Prometheus text-exposition. It must be unauthenticated
+    (a scraper must reach it), routed to DEBUG so a tight scrape loop never floods
+    the INFO log, and must never raise -- degrading to an empty failed-task series
+    when the tracker is absent, so a scrape never reads 500.
+    """
+
+    def _start_server(self):
+        server = frontend.ThreadingHTTPServer(("127.0.0.1", 0), frontend.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_stop)
+        return server
+
+    def _get_text(self, server, path):
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}{path}") as resp:
+            return resp.status, resp.read().decode("utf-8"), resp.headers.get("Content-Type", "")
+
+    def test_metrics_route_returns_200_text_exposition(self):
+        server = self._start_server()
+        status, body, ctype = self._get_text(server, "/metrics")
+        self.assertEqual(status, 200)
+        self.assertIn("text/plain", ctype)
+        self.assertIn("http_request_duration_seconds", body)
+        self.assertIn("tasks_failed_total", body)
+
+    def test_metrics_route_unauthenticated_even_with_token(self):
+        # A scraper must reach the surface without a token; a 401 would read as
+        # "unscrapable". A gated data route must still be refused by the same server.
+        server = self._start_server()
+        with mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True):
+            status, _, _ = self._get_text(server, "/metrics")
+            self.assertEqual(status, 200, "/metrics must stay open for a scraper")
+            try:
+                self._get_text(server, "/api/tags")
+                self.fail("a gated data route should be 401 without a credential")
+            except urllib.error.HTTPError as err:
+                self.assertEqual(err.code, 401)
+
+    def test_metrics_never_raises_without_tracker(self):
+        # A missing tracker must not 500 the scrape -- the failed-task series degrades
+        # to empty and the request-duration histogram is emitted regardless.
+        server = self._start_server()
+        with mock.patch.object(frontend, "TRACKER_PATH", None):
+            status, body, _ = self._get_text(server, "/metrics")
+        self.assertEqual(status, 200, "a missing tracker must not 500 the scrape")
+        self.assertIn("http_request_duration_seconds", body)
+
+    def test_request_duration_histogram_records_route(self):
+        server = self._start_server()
+        # A prior request (the probe) is observed by the time the next scrape renders.
+        self._get_text(server, "/health")
+        time.sleep(0.1)
+        _, body, _ = self._get_text(server, "/metrics")
+        self.assertIn('route="/health"', body)
+        self.assertIn('http_request_duration_seconds_count{route="/health"}', body)
+        self.assertIn('http_request_duration_seconds_bucket{le="Inf",route="/health"}', body)
+
+    def test_metrics_path_routed_to_debug_not_info(self):
+        # A tight scrape loop must not flood the operational (INFO) log.
+        cap = _Capture()
+        cap.setLevel(logging.DEBUG)
+        frontend.log.addHandler(cap)
+        old_level = frontend.log.level
+        frontend.log.setLevel(logging.DEBUG)
+        try:
+            handler = frontend.Handler.__new__(frontend.Handler)
+            handler.client_address = ("127.0.0.1", 12345)
+            handler.path = "/metrics"
+            handler._req_start = time.monotonic()
+            handler.log_message('"%s" %s %s', "GET /metrics HTTP/1.1", "200", "999")
+            self.assertEqual(len(cap.records), 1)
+            self.assertEqual(cap.records[0].levelno, logging.DEBUG)
+        finally:
+            frontend.log.setLevel(old_level)
+            frontend.log.removeHandler(cap)
+
+
+class TestMetricsRendering(unittest.TestCase):
+    """The pure helpers behind the two series (no server, no tracker)."""
+
+    def test_count_failed_tasks_tallies_error_status_by_work(self):
+        tasks = {
+            "a": {"work_name": "work1", "status": "error", "last_error": "boom"},
+            "b": {"work_name": "work1", "status": "error"},
+            "c": {"work_name": "work2", "status": "error"},
+            "d": {"work_name": "work1", "status": "finished"},
+            "e": {"work_name": "work1", "status": "pending"},
+        }
+        self.assertEqual(frontend.count_failed_tasks(tasks), {"work1": 2, "work2": 1})
+
+    def test_count_failed_tasks_ignores_non_dict_and_degrades_to_empty(self):
+        # Non-dict values and an empty map must never raise; empty -> empty mapping
+        # (the "empty series on tracker absence" degradation).
+        self.assertEqual(frontend.count_failed_tasks({}), {})
+        self.assertEqual(
+            frontend.count_failed_tasks({"x": "not-a-dict"}),
+            {},
+        )
+        self.assertEqual(frontend.count_failed_tasks({"x": {"status": "error"}}), {"unknown": 1})
+
+    def test_render_metrics_degrades_to_empty_series_on_tracker_absence(self):
+        # A tracker read that raises (here: an uninitialised path) degrades the
+        # failed-task series to empty without raising.
+        with mock.patch.object(frontend, "TRACKER_PATH", None):
+            body = frontend.render_metrics().decode("utf-8")
+        self.assertNotIn("tasks_failed_total{", body)
+        self.assertIn("# TYPE tasks_failed_total counter", body)
+
+    def test_render_metrics_emits_failed_tasks_from_task_map(self):
+        tasks = {"a": {"work_name": "work1", "status": "error"}}
+        body = frontend.render_metrics(tasks=tasks).decode("utf-8")
+        self.assertIn('tasks_failed_total{work="work1"} 1', body)
+
+    def test_route_label_bounded_and_prefixes_thumb(self):
+        self.assertEqual(frontend._route_label("/api/overview?work=work1"), "/api/overview")
+        self.assertEqual(frontend._route_label("/thumb/abc123.jpg"), "/thumb/")
+        self.assertEqual(frontend._route_label(""), "-")
+        self.assertEqual(frontend._route_label(None), "-")
+
+    def test_metric_label_escapes_injection(self):
+        # A crafted path with a quote / backslash / newline must be escaped so it
+        # cannot break the Prometheus text format or inject a new exposition line.
+        escaped = frontend._metric_label('a"b\\c\nd')
+        self.assertNotIn("\n", escaped, "a newline must never inject a new exposition line")
+        self.assertIn('\\"', escaped, "a double quote must be backslash-escaped")
+        self.assertIn("\\\\", escaped, "a backslash must be escaped")
 
 
 class TestAccessControlHelpers(unittest.TestCase):
