@@ -27,14 +27,14 @@ jobs:
       - name: set up python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.15"
       - name: install
         run: pip install 'bandit[sarif]==1.7.10'
       - name: bandit
         run: bandit -r . -x ./.venv,./tests,./__pycache__ -f sarif -o bandit.sarif
       - name: upload findings
         if: always()
-        uses: github/codeql-action/upload-sarif@3306ba4df796b6b5059316f3af8bdea1e2138c9b # v3
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
         with:
           sarif_file: bandit.sarif
 
@@ -48,7 +48,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: gitleaks
-        uses: gitleaks/gitleaks-action@bcfb9cce635345aac9996cedc19b2de8e01b894f # v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_ENABLE_COMMIT_TRAVERSAL: "true"
@@ -72,7 +72,7 @@ jobs:
       - name: set up python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.15"
       - name: install pip-audit
         run: pip install 'pip-audit==2.10.1'
       - name: audit dependencies
