@@ -68,8 +68,15 @@ def top_per_n(rows, per_n):
 # ---------------------------------------------------------------------------
 
 
+def _safe_json(data):
+    s = json.dumps(data, ensure_ascii=False)
+    s = s.replace("<", "\\u003c")
+    s = s.replace(">", "\\u003e")
+    s = s.replace("&", "\\u0026")
+    return s
+
 def build_html(data):
-    return HTML.replace("__DATA__", json.dumps(data, ensure_ascii=False))
+    return HTML.replace("__DATA__", _safe_json(data))
 
 
 def cmd_build(args):
@@ -489,7 +496,7 @@ def cmd_entities(args):
     out_html = args.html or "tag_review_entities.html"
     out_json = out_html + ".entities.jsonl"
     with open(out_html, "w", encoding="utf-8") as fh:
-        fh.write(ENT_HTML.replace("__DATA__", json.dumps(data, ensure_ascii=False)))
+        fh.write(ENT_HTML.replace("__DATA__", _safe_json(data)))
     with open(out_json, "w", encoding="utf-8") as fh:
         for i, r in enumerate(pruned):
             fh.write(json.dumps({"id": i, **r}, ensure_ascii=False) + "\n")
