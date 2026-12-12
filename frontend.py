@@ -903,21 +903,17 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/thumb/"):
-            filename = unquote(path[len("/thumb/") :])
-            source_key = qs.get("source_key", [None])[0]
-            serve_original = qs.get("original", [None])[0] == "1"
-            if serve_original:
-                orig = _find_original(filename, unquote(source_key) if source_key else None)
-                if orig is None:
-                    self._send_json({"error": "original not found"}, 404)
-                else:
-                    self._send_file(orig, mimetypes.guess_type(orig)[0])
-            else:
-                thumb = _thumb_path_for(filename)
-                if thumb is None:
-                    self._send_json({"error": "thumb not generated"}, 404)
-                else:
-                    self._send_file(thumb, "image/jpeg")
+            filename = unquote(path[len("/thumb/"):])
+            if os.path.isabs(filename) or filename in (".", ".."):
+                self._send_json({"error": "invalid thumb name"}, 400)
+                return
+            safe_filename = os.path.basename(filename)
+            path = os.path.join(THUMB_DIR, safe_filename + ".jpg")
+            if os.path.commonpath([os.path.abspath(THUMB_DIR), os.path.abspath(path)]) != os.path.abspath(THUMB_DIR):
+                self._send_json({"error": "not found"}, 404)
+                return
+            # The file is actually served here
+            self._send_file(path)
             return
 
         self._send_json({"error": "unknown route"}, 404)

@@ -70,21 +70,8 @@ def ollama_post_json(base_url, endpoint, payload, timeout=180):
 
 def vision_request(source_path, prompt, config):
     """Send one image to Ollama's vision endpoint."""
-    encoded = base64.b64encode(_load_image_bytes(source_path)).decode("ascii")
-    response = ollama_post_json(
-        config["ollama_base"],
-        "/api/generate",
-        {
-            "model": config["vision_model"],
-            "prompt": prompt,
-            "stream": False,
-            "images": [encoded],
-        },
-    )
-    result = response.get("response", "")
-    if not result:
-        raise RuntimeError("vision returned no response")
-    return result.strip()
+    result, _ = vision_request_with_stats(source_path, prompt, config)
+    return result
 
 
 def vision_request_with_stats(source_path, prompt, config):

@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TAG candidate review</title>
+<style>
+ :root { --keep:#1a7f37; --drop:#cf222e; --pending:#57606a; }
+ * { box-sizing: border-box; }
+ body { font: 13px/1.4 -apple-system, system-ui, sans-serif; margin:0;
+        background:#f6f8fa; color:#1f2328; }
+ header { position:sticky; top:0; background:#fff; padding:10px 16px;
+          border-bottom:1px solid #d0d7de; display:flex; gap:8px;
+          align-items:center; flex-wrap:wrap; z-index:10; }
+ header b { font-size:14px; }
+ .stats { color:var(--pending); }
+ button { font:inherit; padding:4px 10px; border:1px solid #d0d7de;
+           border-radius:6px; background:#fff; cursor:pointer; }
+ button:hover { background:#f3f4f6; }
+ input, select { font:inherit; padding:4px 8px; border:1px solid #d0d7de;
+                  border-radius:6px; }
+ table { border-collapse:collapse; width:100%; background:#fff; }
+ th, td { text-align:left; padding:4px 8px; border-bottom:1px solid #eaeef2; }
+ th { position:sticky; top:60px; background:#f6f8fa; font-size:12px; }
+ tr[data-decision="keep"] { background:#e6f4ea; }
+ tr[data-decision="drop"] { background:#fbe9ea; color:#8b2c2c; }
+ .n { width:28px; color:var(--pending); text-align:center; }
+ .c { width:64px; text-align:right; font-variant-numeric:tabular-nums; }
+ .g { font-family:ui-monospace, monospace; }
+ .badge { font-weight:700; padding:1px 6px; border-radius:10px; color:#fff; }
+ .b1 { background:#0969da; } .b2 { background:#8250df; } .b3 { background:#1a7f37; }
+ .act button { padding:2px 8px; font-size:12px; margin-right:4px; }
+ #empty { padding:24px; color:var(--pending); }
+</style>
+</head>
+<body>
+<header>
+    <b>TAG candidate review</b>
+    <input id="q" placeholder="filter text…" />
+    <select id="n"><option value="all">all n</option>
+      <option value="1">1-grams</option>
+      <option value="2">2-grams</option>
+      <option value="3">3-grams</option></select>
+    <select id="dec"><option value="pending">pending</option>
+      <option value="keep">keep</option>
+      <option value="drop">drop</option></select>
+    <span class="stats" id="stats"></span>
+    <span style="flex:1"></span>
+    <button id="export">Export decisions</button>
+    <button id="keep-visible">Mark visible keep</button>
+</header>
+<table>
+    <thead><tr><th class="n">n</th><th class="c">count</th>
+      <th>candidate</th><th>decision</th></tr></thead>
+    <tbody id="body"></tbody>
+</table>
+<div id="empty">Nothing matches the filter.</div>
+<script>
+var DATA = [{"id": 0, "ngram": "</script><script>window.__xss=1</script>", "count": 5, "n": 1}];
+var decisions = {};
+try {
+   var saved = JSON.parse(localStorage.getItem("tag_review") || "{}");
+   if (saved.decisions) decisions = saved.decisions;
+   if (saved.q) document.getElementById("q").value = saved.q;
+} catch (e) {}
+function dec(id){ return decisions[id] || "pending"; }
+function persist(){
+   localStorage.setItem("tag_review", JSON.stringify({
+      decisions: decisions,
+      q: document.getElementById("q").value,
+      n: document.getElementById("n").value,
+      dec: document.getElementById("dec").value
+   }));
+}
+function esc(s){ return s.replace(/[&<>"']/g, function(c){
+   return {'"':'&quot;','&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;'}[c]; }); }
+function matches(r){
+   var q = document.getElementById("q").value.toLowerCase();
+   var n = document.getElementById("n").value;
+   var d = document.getElementById("dec").value;
+   if (n !== "all" && String(r.n) !== n) return false;
+   if (d === "keep" && dec(r.id) !== "keep") return false;
+   if (d === "drop" && dec(r.id) !== "drop") return false;
+   if (d === "pending" && dec(r.id) !== "pending") return false;
+   if (q && (r.ngram + " " + r.count).toLowerCase().indexOf(q) === -1) return false;
+   return true;
+}
+function refreshStats(){
+   var keep=0, drop=0;
+   for (var i=0;i<DATA.length;i++){
+      var d = dec(DATA[i].id);
+      if (d === "keep") keep++; else if (d === "drop") drop++;
+   }
+   document.getElementById("stats").textContent =
+      DATA.length + " rows · keep " + keep + " · drop " + drop;
+}
+function render(){
+   var body = document.getElementById("body");
+   body.innerHTML = "";
+   var shown = 0;
+   DATA.forEach(function(r){
+      if (!matches(r)) return;
+      shown++;
+      var tr = document.createElement("tr");
+      tr.id = "row_" + r.id;
+      tr.dataset.decision = dec(r.id);
+      var ncls = "b" + Math.min(r.n, 3);
+      var act = ['<button data-id="'+r.id+'" data-v="keep">keep</button>',
+                 '<button data-id="'+r.id+'" data-v="drop">drop</button>',
+                '<button data-id="'+r.id+'" data-v="pending">'
+                   + (dec(r.id) ? "clear" : "•") + '</button>'].join("");
+      tr.innerHTML =
+           '<td class="n">'+r.n+'</td>'
+         + '<td class="c">'+r.count+'</td>'
+         + '<td class="g">'+esc(r.ngram)
+             + ' <span class="badge '+ncls+'">n'+r.n+'</span></td>'
+         + '<td>'+ act + '</td>';
+      body.appendChild(tr);
+   });
+   document.getElementById("empty").style.display = shown ? "none" : "block";
+   refreshStats();
+}
+function setDec(id, v, clear){
+   if (clear) delete decisions[id];
+   else decisions[id] = v;
+   var tr = document.getElementById("row_" + id);
+   if (tr) tr.dataset.decision = v;
+   refreshStats(); persist();
+}
+document.addEventListener("click", function(e){
+   var t = e.target;
+   if (t.dataset && t.dataset.id !== undefined){
+      var id = t.dataset.id, v = t.dataset.v;
+      setDec(id, v, v === "pending");
+   }
+});
+document.getElementById("export").onclick = function(){
+   var out = DATA.map(function(r){
+      var d = dec(r.id);
+      if (!d) return null;
+      return {id: r.id, ngram: r.ngram, count: r.count, n: r.n, decision: d};
+   }).filter(Boolean);
+   var blob = new Blob([JSON.stringify(out, null, 2)],
+                       {type: "application/json"});
+   var url = URL.createObjectURL(blob);
+   var a = document.createElement("a");
+   a.href = url; a.download = "tag_review.decisions.json";
+   document.body.appendChild(a); a.click(); document.body.removeChild(a);
+   URL.revokeObjectURL(url);
+   persist();
+};
+document.getElementById("keep-visible").onclick = function(){
+   DATA.forEach(function(r){ if (matches(r)){ decisions[r.id] = "keep"; } });
+   persist(); render();
+};
+document.getElementById("q").oninput = render;
+document.getElementById("n").onchange = function(){ persist(); render(); };
+document.getElementById("dec").onchange = function(){ persist(); render(); };
+render();
+</script>
+</body>
+</html>
