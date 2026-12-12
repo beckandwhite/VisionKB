@@ -26,3 +26,13 @@ eval/report.html
 eval/results.jsonl
 .playwright-mcp/
 .vscode/settings.json
+
+# secrets / local config
+.env
+*.pem
+*.key
+*.p12
+secrets/
+.aws/credentials
+node_modules
+*.pyc
