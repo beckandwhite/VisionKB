@@ -526,17 +526,6 @@ function renderTagCloud(tags) {
     }
 }
 
-function populateTagFilter(tags) {
-    state.lastTags = tags;
-    const sel = $("#filter-tag");
-    const current = sel.value;
-    sel.innerHTML = '<option value="">tag: all</option>' +
-        tags.map((t) =>
-            '<option value="' + esc(t.tag) + '">' +
-            esc(t.tag) + " (" + t.count + ")</option>").join("");
-    if (current) sel.value = current;
-}
-
 // ----- polling + wiring -----------------------------------------------------
 function setPoll(on) {
     const dot = $("#live-dot");
