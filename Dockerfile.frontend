@@ -22,6 +22,12 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status==200 else 1)"]
 
+# Create a non-root unprivileged user (issue #85).
+# Must come after static asset copies (read-only needed) and before CMD.
+RUN groupadd --system app && \
+    useradd --system --gid app --home /app app
+USER app
+
 # Bind 0.0.0.0 *inside* the container so the compose host mapping can reach it.
 # That is a non-loopback bind, so (issue #81) the WebUI now refuses to start
 # without a shared secret: it reads WEBUI_TOKEN from the environment and gates

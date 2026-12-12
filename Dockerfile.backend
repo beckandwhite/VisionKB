@@ -20,4 +20,12 @@ COPY config.template.json ./
 
 # Source images are bind-mounted read-only at /data/images by docker-compose;
 # outputs (tracker, JSONL, thumbnails) land in the bind-mounted workspace.
+
+# Create a non-root unprivileged user (issue #85).
+# Must come after pip install/spacy download (need write access for build steps)
+# and before CMD. The bind-mounted /data directory is handled by docker compose.
+RUN groupadd --system app && \
+    useradd --system --gid app --home /app app
+USER app
+
 CMD ["python", "backend.py", "--screenshot-dir", "/data/images"]
