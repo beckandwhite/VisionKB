@@ -75,6 +75,7 @@ def _safe_json(data):
     s = s.replace("&", "\\u0026")
     return s
 
+
 def build_html(data):
     return HTML.replace("__DATA__", _safe_json(data))
 
