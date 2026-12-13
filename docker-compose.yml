@@ -39,7 +39,7 @@ services:
     # no data, so a crashed/hung container reads (unhealthy) and `restart:
     # unless-stopped` (below) recovers it. `timeout=4` sits under the 5s probe
     # timeout so a hung server fails the probe within the window instead of
-    # blocking it. `python` is the image's own interpreter (python:3.11-slim).
+    # blocking it. `python` is the image's own interpreter (python:3.15-slim).
     healthcheck:
       test:
         - CMD
