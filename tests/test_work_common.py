@@ -84,6 +84,14 @@ class TestParseJsonResponse(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertEqual(work_common.parse_json_response(text), payload)
 
+    def test_trailing_data_after_first_object_is_ignored(self):
+        self.assertEqual(
+            work_common.parse_json_response('{"a": 1}\n{"b": 2}'), {"a": 1}
+        )
+        self.assertEqual(
+            work_common.parse_json_response('{"a": 1} Hope this helps!'), {"a": 1}
+        )
+
     def test_invalid_json_raises_json_decode_error(self):
         with self.assertRaises(json.JSONDecodeError):
             work_common.parse_json_response("not json at all")

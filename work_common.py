@@ -8,13 +8,20 @@ import urllib.error
 import urllib.request
 
 try:
-    import pillow_heif
     from PIL import Image
 
-    pillow_heif.register_heif_opener()
     _PIL_AVAILABLE = True
 except ImportError:
     _PIL_AVAILABLE = False
+
+# HEIC/HEIF support is an optional Pillow plugin. Its absence must not disable
+# Pillow for PNG/JPEG (it used to, because both imports shared one try block).
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
 
 
 # Extensions Ollama's vision loader cannot decode natively and that we
@@ -116,7 +123,16 @@ def parse_json_response(text):
         cleaned = cleaned.split("\n", 1)[-1]
         if cleaned.endswith("```"):
             cleaned = cleaned[:-3]
-    return json.loads(cleaned.strip())
+    cleaned = cleaned.strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        # "Extra data": the model emitted a valid object followed by trailing
+        # text / a second object. Keep the first object instead of failing.
+        if exc.msg != "Extra data":
+            raise
+        value, _end = json.JSONDecoder().raw_decode(cleaned)
+        return value
 
 
 def result_record(source, output=None, error=None):

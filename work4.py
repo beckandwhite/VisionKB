@@ -8,16 +8,24 @@ is always a JPEG.
 
 import contextlib
 import os
+import sys
 from pathlib import Path
 
 try:
-    import pillow_heif
     from PIL import Image
 
-    pillow_heif.register_heif_opener()
     _PIL_AVAILABLE = True
 except ImportError:
     _PIL_AVAILABLE = False
+
+# HEIC/HEIF support is an optional Pillow plugin. Its absence must not disable
+# Pillow for PNG/JPEG (it used to, because both imports shared one try block).
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
 
 
 # Longest side of every thumbnail, matching the old `sips -Z 320`.
@@ -27,7 +35,11 @@ THUMBNAIL_MAX_DIM = 320
 def run(source, config):
     """Generate the thumbnail file and return whether it exists."""
     if not _PIL_AVAILABLE:
-        return False
+        raise RuntimeError(
+            "thumbnail generation failed: Pillow is not installed in {} "
+            "(run backend with the project venv: .venv/bin/python backend.py, "
+            "or `pip install -r requirements.txt`)".format(sys.executable)
+        )
     output_dir = config["thumbnails_dir"]
     output_dir.mkdir(parents=True, exist_ok=True)
     destination = output_dir / (Path(source["filename"]).stem + ".jpg")
