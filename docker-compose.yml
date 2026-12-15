@@ -27,7 +27,7 @@ services:
     # server refuses a non-loopback bind without a shared secret, so a network-
     # reachable start always requires the token.
     ports:
-      - "${WEBUI_PUBLISH:-127.0.0.1:8000}"
+      - "${WEBUI_PUBLISH:-127.0.0.1:8000}:8000"
     environment:
       # The shared secret that gates every /api/* and /thumb/* route plus
       # POST /api/config. Generate one with `openssl rand -hex 32` and pass it in
