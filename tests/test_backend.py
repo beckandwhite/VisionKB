@@ -156,6 +156,69 @@ class TestListImages(unittest.TestCase):
     def test_empty_directory_yields_nothing(self):
         self.assertEqual(backend.list_images(self.d, self.exts), [])
 
+    def test_follows_a_symlinked_root_like_a_network_mountpoint(self):
+        # A NFS/SMB share appears as a directory (or a symlink to one) at the
+        # configured path; the walk must reach files beneath it (issue #68).
+        self._mk("a.jpg", mtime=1000)
+        os.makedirs(os.path.join(self.d, "sub", "deeper"))
+        deep = os.path.join(self.d, "sub", "deeper", "b.png")
+        with open(deep, "wb") as fh:
+            fh.write(b"img")
+        link = self.d + "-link"
+        os.symlink(self.d, link)
+        self.addCleanup(os.unlink, link)
+        result = backend.list_images(link, self.exts)
+        self.assertEqual(sorted(self._names(result)), ["a.jpg", "b.png"])
+
+
+# ---------------------------------------------------------------------------
+# source_dir_warnings (issue #68)
+# ---------------------------------------------------------------------------
+
+
+class TestSourceDirWarnings(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="backend-warn-")
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+
+    def test_healthy_folder_with_images_has_no_warning(self):
+        self.assertEqual(backend.source_dir_warnings(self.d, ["/x/a.jpg"]), [])
+
+    def test_missing_folder_is_reported(self):
+        gone = os.path.join(self.d, "gone")
+        warnings = backend.source_dir_warnings(gone, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("does not exist", warnings[0])
+
+    def test_file_instead_of_folder_is_reported(self):
+        path = os.path.join(self.d, "file.jpg")
+        Path(path).write_bytes(b"x")
+        warnings = backend.source_dir_warnings(path, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("not a directory", warnings[0])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses permissions")
+    def test_unreadable_folder_is_reported(self):
+        locked = os.path.join(self.d, "locked")
+        os.mkdir(locked)
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o700)
+        warnings = backend.source_dir_warnings(locked, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("not readable", warnings[0])
+
+    def test_empty_folder_hints_at_an_unmounted_share(self):
+        warnings = backend.source_dir_warnings(self.d, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("No supported images", warnings[0])
+        self.assertIn("mounted", warnings[0])
+
+    def test_a_list_is_checked_entry_by_entry(self):
+        gone = os.path.join(self.d, "gone")
+        warnings = backend.source_dir_warnings([self.d, gone], ["/x/a.jpg"])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("does not exist", warnings[0])
+
 
 # ---------------------------------------------------------------------------
 # work_by_name
@@ -460,6 +523,29 @@ class TestRun(_RunCase):
             rc = backend.run(args)
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 2)
+
+    def test_warns_on_stderr_when_source_dir_is_empty(self):
+        env_dir, source_dir = self._workspace([WORK1], source_count=0)
+        err = io.StringIO()
+        with (
+            mock.patch.object(backend, "HANDLERS", {"work1": _ok_handler([])}),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = backend.run(self._args(source_dir))
+        self.assertEqual(rc, 0)
+        self.assertIn("WARNING: No supported images found", err.getvalue())
+
+    def test_no_warning_when_source_dir_has_images(self):
+        env_dir, source_dir = self._workspace([WORK1], source_count=1)
+        err = io.StringIO()
+        with (
+            mock.patch.object(backend, "HANDLERS", {"work1": _ok_handler([])}),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            backend.run(self._args(source_dir))
+        self.assertNotIn("WARNING", err.getvalue())
 
     def test_deadline_stops_before_the_next_task(self):
         calls = []

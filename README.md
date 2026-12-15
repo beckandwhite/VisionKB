@@ -70,6 +70,44 @@ docker compose down
 > and replaces the macOS-only `sips` call with Pillow, so the pipeline now builds
 > and runs on Linux as well as macOS.
 
+**Screenshots on a network share (server / NAS deployment)**
+
+The backend only ever sees a plain directory at `/data/images`, so a network share
+works as long as the Docker host has it **mounted as a normal directory** and you
+point `SOURCE_IMAGES_DIR` at that mount point. Mount on the host, not inside the
+container -- the container never needs network credentials.
+
+```bash
+# Linux, NFS (add to /etc/fstab to survive reboots)
+sudo mkdir -p /mnt/screenshots
+sudo mount -t nfs nas.local:/export/screenshots /mnt/screenshots
+
+# Linux, SMB/CIFS (use a credentials file rather than password= on the command line)
+sudo mount -t cifs //nas.local/screenshots /mnt/screenshots \
+  -o credentials=/etc/smb-screenshots.cred,ro,uid=$(id -u),gid=$(id -g)
+
+# Windows + WSL2: the UNC path \\nas\screenshots is mounted via drvfs
+sudo mkdir -p /mnt/screenshots
+sudo mount -t drvfs '\\nas\screenshots' /mnt/screenshots
+
+export SOURCE_IMAGES_DIR=/mnt/screenshots
+docker compose up
+```
+
+Notes:
+
+- Keep `./workspace` on **local disk**. The pipeline lock uses `flock`, which is
+  unreliable on NFS/SMB; only the (read-only) source images belong on the share.
+- Files are tracked by their in-container path (`/data/images/...`), so the same
+  library keeps its history if you move the mount to a different host path.
+- The mount must be up *before* `docker compose up`. A share that is unmounted,
+  missing or unreadable looks like an empty folder to the walk, so on start the
+  backend prints a `WARNING:` to stderr (`docker compose logs backend`) when the
+  source folder does not exist, is unreadable, or contains no supported images.
+- The scan is a plain `os.walk`; large shares are slow to list the first time, and
+  `mtime` ordering ("newest first") depends on the server's clock/timestamps.
+- Not supported yet: S3 / object storage (deferred until there is a concrete need).
+
 **Testing the Docker setup (end-to-end)**
 
 `tests/test_e2e_docker.py` exercises the real compose stack: it builds both images,

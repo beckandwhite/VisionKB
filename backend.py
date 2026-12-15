@@ -32,6 +32,31 @@ def list_images(directory, extensions):
     return tracker.list_source_paths(directory, extensions, newest_first=True)
 
 
+def source_dir_warnings(directory, images):
+    """Return human-readable warnings about unusable source folder(s) (issue #68).
+
+    ``os.walk`` swallows listing errors, so a missing, unreadable or not-yet-mounted
+    network share (NFS/SMB bind-mounted at ``/data/images``) otherwise looks exactly
+    like an empty library: the run "completes" having processed nothing. ``images``
+    is the discovery result for ``directory`` (a path string or a list of them).
+    """
+    dirs = [directory] if isinstance(directory, str) else list(directory)
+    warnings = []
+    for d in dirs:
+        if not os.path.exists(d):
+            warnings.append(f"Source folder {d!r} does not exist.")
+        elif not os.path.isdir(d):
+            warnings.append(f"Source path {d!r} is not a directory.")
+        elif not os.access(d, os.R_OK | os.X_OK):
+            warnings.append(f"Source folder {d!r} is not readable by this user.")
+    if not images and not warnings:
+        warnings.append(
+            f"No supported images found under {', '.join(map(repr, dirs))}. If this is a "
+            "network share (NFS/SMB), check that it is mounted and readable."
+        )
+    return warnings
+
+
 def acquire_lock(path, wait):
     path.parent.mkdir(parents=True, exist_ok=True)
     # The handle must stay open for the caller (released via flock(LOCK_UN) +
@@ -123,6 +148,8 @@ def run(args):
             else config["source_dir"]
         )
         images = list_images(source_dir, set(config["supported_images"]))
+        for warning in source_dir_warnings(source_dir, images):
+            print(f"WARNING: {warning}", file=sys.stderr, flush=True)
         payload = tracker.load_registry(config["tracker_path"])
         sources, tasks = payload["sources"], payload["tasks"]
         new_count, _total = tracker.reconcile(source_dir, set(config["supported_images"]), sources)
