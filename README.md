@@ -70,6 +70,27 @@ docker compose down
 > and replaces the macOS-only `sips` call with Pillow, so the pipeline now builds
 > and runs on Linux as well as macOS.
 
+**Testing the Docker setup (end-to-end)**
+
+`tests/test_e2e_docker.py` exercises the real compose stack: it builds both images,
+runs the backend container over a fixture screenshot, starts the frontend container
+and checks what the WebUI serves (health, token gate, timeline, thumbnails, non-root
+user, refusal to start without `WEBUI_TOKEN`). Ollama is replaced by a small fake on
+the host, so it needs only Docker -- no GPU or models.
+
+```bash
+pip install pytest
+RUN_DOCKER_E2E=1 python -m pytest tests/test_e2e_docker.py -v   # ~1-5 min, builds images
+```
+
+It is opt-in (skipped without `RUN_DOCKER_E2E=1`, so `python -m unittest discover -s
+tests` stays fast) and runs in CI as the `docker-e2e` job. Each run uses a throwaway
+compose project and a temp workspace; it never touches your `./workspace`.
+
+> The containers run as an unprivileged user, so on Linux the host `./workspace`
+> directory must be writable by it (e.g. `chmod 777 workspace`, or a matching uid).
+> Docker Desktop on macOS handles this transparently.
+
 ---
 
 ## What it does, How it is working

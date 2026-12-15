@@ -35,6 +35,30 @@ jobs:
       - name: smoke test
         run: python -m unittest discover -s tests
 
+  # End-to-end test of the dockerized workflow (issue #69): builds both images,
+  # brings the shipped docker-compose.yml up against a fake Ollama, runs the backend
+  # container over a fixture image and checks what the frontend container serves.
+  # Needs only Docker, so it runs on a stock hosted runner -- no Ollama or GPU.
+  docker-e2e:
+    runs-on: ubuntu-latest
+    needs: lint
+    timeout-minutes: 30
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install tooling
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: install pytest
+        run: pip install pytest
+      - name: docker e2e test
+        env:
+          RUN_DOCKER_E2E: "1"
+        run: python -m pytest tests/test_e2e_docker.py -v
+
   # End-to-end pipeline test on the self-hosted macOS+Ollama runner (issue #14).
   # It builds the backend image (proving the Dockerfile) and runs one image
   # through the real pipeline. `needs: lint` so a broken build never reaches it.

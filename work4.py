@@ -36,9 +36,9 @@ def run(source, config):
     """Generate the thumbnail file and return whether it exists."""
     if not _PIL_AVAILABLE:
         raise RuntimeError(
-            "thumbnail generation failed: Pillow is not installed in {} "
+            f"thumbnail generation failed: Pillow is not installed in {sys.executable} "
             "(run backend with the project venv: .venv/bin/python backend.py, "
-            "or `pip install -r requirements.txt`)".format(sys.executable)
+            "or `pip install -r requirements.txt`)"
         )
     output_dir = config["thumbnails_dir"]
     output_dir.mkdir(parents=True, exist_ok=True)
