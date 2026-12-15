@@ -681,11 +681,21 @@ def _truncate_ocr(ocr_text):
 
 
 def _thumb_path_for(filename):
-    """Absolute path to thumbnails/<stem>.jpg, or None if absent."""
-    if not filename:
+    """Absolute path to thumbnails/<stem>.jpg, or None if absent.
+
+    Thumbnails are flat files in THUMB_DIR, so ``filename`` is reduced to its
+    basename and the joined path is confined to THUMB_DIR (CWE-22: a ``../``
+    or absolute ``filename`` must never resolve outside the thumbnail dir)."""
+    if not filename or os.path.isabs(filename):
         return None
-    stem = os.path.splitext(filename)[0]
-    path = os.path.join(THUMB_DIR, stem + ".jpg")
+    name = os.path.basename(filename.replace("\\", "/"))
+    if name in ("", ".", ".."):
+        return None
+    stem = os.path.splitext(name)[0]
+    thumb_dir = os.path.abspath(THUMB_DIR)
+    path = os.path.abspath(os.path.join(thumb_dir, stem + ".jpg"))
+    if os.path.commonpath([thumb_dir, path]) != thumb_dir:
+        return None
     return path if os.path.isfile(path) else None
 
 

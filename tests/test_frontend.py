@@ -360,6 +360,31 @@ class TestMetricsRendering(unittest.TestCase):
         self.assertEqual(frontend._route_label(""), "-")
         self.assertEqual(frontend._route_label(None), "-")
 
+    def test_thumb_path_confined_to_thumb_dir(self):
+        # Issue #83 (CWE-22): ../ and absolute names must not escape THUMB_DIR.
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            thumbs = Path(tmp) / "thumbs"
+            thumbs.mkdir()
+            (thumbs / "shot-1.jpg").write_bytes(b"jpg")
+            (Path(tmp) / "secret.jpg").write_bytes(b"secret")
+            with mock.patch.object(frontend, "THUMB_DIR", str(thumbs)):
+                self.assertEqual(
+                    frontend._thumb_path_for("shot-1.png"), os.path.abspath(thumbs / "shot-1.jpg")
+                )
+                for bad in (
+                    "../secret.jpg",
+                    "../../secret.jpg",
+                    "..\\secret.jpg",
+                    str(Path(tmp) / "secret.jpg"),
+                    "..",
+                    ".",
+                    "",
+                    None,
+                ):
+                    self.assertIsNone(frontend._thumb_path_for(bad), bad)
+
     def test_metric_label_escapes_injection(self):
         # A crafted path with a quote / backslash / newline must be escaped so it
         # cannot break the Prometheus text format or inject a new exposition line.
