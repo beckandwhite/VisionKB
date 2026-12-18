@@ -171,7 +171,7 @@ back into `canonical_tags.json` (append-only; promote `proposed` →
 
 | File | Action |
 |---|---|
-| `Plans/NERv3.md` | This design. |
+| `Plans/NamedEntityRecognition_v3.md` | This design. |
 | `work7.py` | New — build / resolve / apply; stdlib; atomic writes. |
 | `tag_review.py` | Extend — `entities` subcommand + HTML mode (keep/drop/confirm-aka), Export → `.entity.decisions.json` → `work7 apply`. |
 | `config.template.json`, `.workspace/config.json` | Add `work7` entry (`scope:"dataset"`, `result_file:"canonical_tags.json"`, `enabled:false`) + `aliases.curated.json` artifact key. |

@@ -2,7 +2,7 @@
 """Work 7: a growing, typed canonical tag registry with an AKA layer.
 
 This is a dataset-wide producer (run separately, like work5/work6). It is the
-consolidation + tagging layer described in Plans/NERv3.md.
+consolidation + tagging layer described in Plans/NamedEntityRecognition_v3.md.
 
 Why a new artifact: ``named_entities.jsonl`` already collapses the *trivial*
 aliases (case / diacritics / Hungarian-vs-Western word order, e.g. "Wittek
