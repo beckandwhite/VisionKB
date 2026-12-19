@@ -210,6 +210,8 @@ curl -s localhost:11434/api/tags | jq   # list models; expect the two above
     ├── work3.py                # classifier
     ├── work4.py                # thumbnail generation
      ├── work5.py                  # dataset-wide similarity/duplicate producer
+     ├── work6.py                  # dataset-wide n-gram TAG candidate miner
+     ├── work7.py                  # dataset-wide typed canonical tag registry + AKA
       ├── config.template.json     # canonical config + TAG_LIST; seeds every env
       └── .workspace/              # default env config + isolated per-env folders
            └── <env>/              # per-env config + annotations/tracker/KB artifacts
@@ -302,32 +304,44 @@ path foreign keys plus file sizes, a run ID, and the input picture count. Source
 filenames and dates are joined from the tracker. A later consumer can process this artifact without
 rerunning the scan or involving the worker queue.
 
+Two more producers follow the same pattern:
+
+- `python3 work6.py -env DEV` mines frequent 1/2/3-gram TAG candidates from the
+  work1 answers and writes `.workspace/DEV/work6_tag_candidates.jsonl`, a flat
+  list for human cherry-picking into the canonical `TAG_LIST`.
+- `python3 work7.py build -env DEV` builds the typed canonical tag registry with
+  an AKA layer at `.workspace/DEV/canonical_tags.json`, from the environment's
+  `named_entities.jsonl` (+ optional work6 candidates). Its `resolve` subcommand
+  tags each screenshot against the registry and `apply` folds human review
+  decisions back in. Design: [NamedEntityRecognition_v3.md](Plans/NamedEntityRecognition_v3.md).
+
 ### 3. Extending the worker set
 
 To add a new per-picture operation, create the next worker module from
-`new_worker_template.py`:
+`new_worker_template.py` (the `work6`/`work7` numbers are taken by the
+dataset-wide producers above):
 
 ```bash
-cp new_worker_template.py work6.py
+cp new_worker_template.py work8.py
 ```
 
 Then update the copy:
 
-1. Set `NAME = "work6"`.
+1. Set `NAME = "work8"`.
 2. Implement `run(source, config)`. The in-memory `source` object contains the
   canonical `source_key`; return a JSON-serializable result record containing
   only `source_key` and `output`, normally using `work_common.result_record(...)`.
 3. Add the handler import and registration in `backend.py`:
 
 ```python
-import work6
+import work8
 
 HANDLERS = {
     "work1": work1.run,
     "work2": work2.run,
     "work3": work3.run,
     "work4": work4.run,
-    "work6": work6.run,
+    "work8": work8.run,
 }
 ```
 
@@ -335,26 +349,27 @@ HANDLERS = {
 
 ```json
 {
-  "name": "work6",
+  "name": "work8",
   "scope": "per_source",
-  "handler": "work6",
+  "handler": "work8",
   "output": "jsonl",
-  "result_file": "work6.jsonl",
+  "result_file": "work8.jsonl",
   "enabled": true
 }
 ```
 
-The runner creates one Work 6 task for every source, claims it independently,
-and writes results to `.workspace/<env>/work6.jsonl`. A work can be disabled
+The runner creates one Work 8 task for every source, claims it independently,
+and writes results to `.workspace/<env>/work8.jsonl`. A work can be disabled
 without removing its historical task or result data by setting `enabled` to
 `false` for future runs.
 
 **Run only one worker.** `backend.py` runs every enabled per-source work, and the
 individual modules (`work1`–`work4`) have no `__main__`, so they cannot be run
-directly — only `work5.py` is standalone today. To process a single worker, in
+directly — only the dataset-wide producers (`work5.py`, `work6.py`, `work7.py`)
+are standalone. To process a single worker, in
 `.workspace/<env>/config.json` set `"enabled": true` for it and `"enabled": false`
 for the others, then run `backend.py` as usual (`backend.py` runs only the enabled
-per-source works, `backend.py:123`). This is per-environment and affects all
+per-source works). This is per-environment and affects all
 future runs; historical task and result data are preserved. A `--only`/`--work`
 flag that avoids editing JSON per run is proposed in `Plans/env_admin.md`.
 
