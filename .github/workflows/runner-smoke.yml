@@ -31,6 +31,14 @@ jobs:
   smoke:
     name: "runner + ollama smoke"
     runs-on: [self-hosted, self-hosted-macos-ollama]
+    # Mapped from the repository secret so the "reach Ollama" step below can
+    # probe it. GitHub only exposes repo secrets inside a job when explicitly
+    # mapped here; without this the :? guard fails with "not set" every time.
+    # If the secret is unset this resolves to an empty string and the guard
+    # fails with the same actionable message -- create it under Settings ->
+    # Secrets and variables -> Actions before the first dispatch.
+    env:
+      OLLAMA_BASE: ${{ secrets.OLLAMA_BASE }}
     steps:
     - name: "checkout (pinned, credentials not cached)"
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
