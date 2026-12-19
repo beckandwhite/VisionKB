@@ -22,6 +22,7 @@ import contextlib
 import fcntl
 import io
 import json
+import logging
 import os
 import shutil
 import sys
@@ -37,6 +38,13 @@ if REPO_ROOT not in sys.path:
 
 import backend  # noqa: E402
 import config_loader  # noqa: E402
+
+# Keep the suite hermetic whatever the class-execution order: a NullHandler on
+# the root logger makes the logging.basicConfig() in backend.main() a no-op
+# under test, so the runner's log records never leak to the console (issue
+# #147). Tests that assert on log records use self.assertLogs(), which captures
+# on the named logger directly and is immune to this.
+logging.getLogger().addHandler(logging.NullHandler())
 
 _HAS_FLOCK = hasattr(fcntl, "flock")
 
@@ -524,17 +532,15 @@ class TestRun(_RunCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 2)
 
-    def test_warns_on_stderr_when_source_dir_is_empty(self):
+    def test_warns_when_source_dir_is_empty(self):
         env_dir, source_dir = self._workspace([WORK1], source_count=0)
-        err = io.StringIO()
         with (
             mock.patch.object(backend, "HANDLERS", {"work1": _ok_handler([])}),
-            contextlib.redirect_stdout(io.StringIO()),
-            contextlib.redirect_stderr(err),
+            self.assertLogs("backend", level="WARNING") as logs,
         ):
             rc = backend.run(self._args(source_dir))
         self.assertEqual(rc, 0)
-        self.assertIn("WARNING: No supported images found", err.getvalue())
+        self.assertIn("No supported images found", "\n".join(logs.output))
 
     def test_no_warning_when_source_dir_has_images(self):
         env_dir, source_dir = self._workspace([WORK1], source_count=1)
