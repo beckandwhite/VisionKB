@@ -14,7 +14,11 @@ RUN pip install --no-cache-dir -r requirements.lock
 
 # Bake the small spacy model into the image. NER is experimental; upgrade to
 # en_core_web_lg when NER matures (issue #14, out of scope for now).
-RUN python -m spacy download en_core_web_sm
+# Installed from a pinned wheel URL for reproducible builds (`spacy download`
+# would fetch whatever the latest release is). en_core_web_sm 3.8.0 is the
+# release that pairs with the locked spacy 3.8.x — bump both together.
+RUN pip install --no-cache-dir \
+    "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"
 
 # Pipeline source + the canonical config template the loader reads.
 COPY *.py ./
@@ -24,7 +28,7 @@ COPY config.template.json ./
 # outputs (tracker, JSONL, thumbnails) land in the bind-mounted workspace.
 
 # Create a non-root unprivileged user (issue #85).
-# Must come after pip install/spacy download (need write access for build steps)
+# Must come after pip install steps (need write access for build steps)
 # and before CMD. The bind-mounted /data directory is handled by docker compose.
 RUN groupadd --system app && \
     useradd --system --gid app --home /app app
