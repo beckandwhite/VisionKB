@@ -65,6 +65,9 @@ jobs:
   integration:
     runs-on: [self-hosted, self-hosted-macos-ollama]
     needs: lint
+    # Locked policy (SECURITY.md / DECISIONS.md): self-hosted jobs trigger only
+    # on `push` to main or manual dispatch -- never on `pull_request` (issue #150).
+    if: github.event_name == 'push'
     env:
       # The test reaches Ollama via this; the config loader's OLLAMA_BASE_URL
       # override (issue #14) feeds it to the pipeline.
