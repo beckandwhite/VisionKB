@@ -11,6 +11,9 @@ histogram and a per-work failed-task counter. Like the health probes it is
 unauthenticated (a scraper must reach it), routed to DEBUG, and never raises --
 degrading to an empty failed-task series when the tracker is absent.
 
+And every response helper must carry the baseline browser-protection headers
+(issue #141): X-Content-Type-Options, Referrer-Policy, and X-Frame-Options.
+
 No Ollama or network dependency: a real ThreadingHTTPServer is bound to an ephemeral
 port for the per-request tests, and the banner is exercised by running main() with
 the server and config resolution mocked.
@@ -577,6 +580,76 @@ class TestRouteAuth(unittest.TestCase):
                 server, "/api/config", method="POST", body={"source_dir": ["/etc"]}, token="s3cr3t"
             )
             self.assertEqual(status, 400)
+
+
+class TestSecurityHeaders(unittest.TestCase):
+    """Every response helper must carry the baseline security headers (issue #141).
+
+    The WebUI is loopback-only by default, but when an operator publishes it on a
+    non-loopback interface (WEBUI_PUBLISH, issue #81) these are the standard
+    baseline headers for any web-exposed surface (CWE-693): nosniff, a referrer
+    policy, and clickjacking protection. All four response helpers -- JSON, the 401
+    challenge, static files, and the metrics scrape -- must carry them.
+    """
+
+    EXPECTED_HEADERS = {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "X-Frame-Options": "SAMEORIGIN",
+    }
+
+    def _start(self):
+        server = frontend.ThreadingHTTPServer(("127.0.0.1", 0), frontend.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_stop)
+        return server
+
+    def _get(self, server, path):
+        # The parsed headers outlive the response object, so they can be asserted
+        # after the body has been read and the connection closed.
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}{path}") as resp:
+            resp.read()
+            return resp.status, resp.headers
+
+    def _assert_security_headers(self, headers, where):
+        for name, value in self.EXPECTED_HEADERS.items():
+            self.assertEqual(headers.get(name), value, f"{where}: missing {name}")
+
+    def test_json_response_carries_security_headers(self):
+        server = self._start()
+        status, headers = self._get(server, "/health")
+        self.assertEqual(status, 200)
+        self._assert_security_headers(headers, "/health")
+
+    def test_static_file_response_carries_security_headers(self):
+        server = self._start()
+        status, headers = self._get(server, "/")
+        self.assertEqual(status, 200)
+        self._assert_security_headers(headers, "/")
+
+    def test_metrics_response_carries_security_headers(self):
+        server = self._start()
+        status, headers = self._get(server, "/metrics")
+        self.assertEqual(status, 200)
+        self._assert_security_headers(headers, "/metrics")
+
+    def test_unauthorized_challenge_carries_security_headers(self):
+        # The 401 challenge is a response too -- it must carry the headers as well.
+        server = self._start()
+        with mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True):
+            try:
+                self._get(server, "/api/tags")
+                self.fail("a gated data route should be 401 without a credential")
+            except urllib.error.HTTPError as err:
+                self.assertEqual(err.code, 401)
+                self._assert_security_headers(err.headers, "/api/tags (401)")
 
 
 class TestBindPolicy(unittest.TestCase):
