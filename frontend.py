@@ -1111,11 +1111,28 @@ class Handler(BaseHTTPRequestHandler):
         else:
             log.info(message)
 
+    def _send_security_headers(self):
+        """Baseline browser-protection headers on every response (issue #141).
+
+        The WebUI is loopback-only by default, but when an operator publishes it on
+        a non-loopback interface (WEBUI_PUBLISH, issue #81) these are the standard
+        baseline headers for any web-exposed surface (CWE-693): nosniff stops MIME
+        sniffing of the JSON/asset bodies, the referrer policy limits cross-origin
+        referrer leakage, and X-Frame-Options is clickjacking protection. A
+        Content-Security-Policy is deliberately out of scope: index.html uses inline
+        style attributes, so a strict style-src would break the UI without
+        'unsafe-inline' -- CSP is a separate, larger change.
+        """
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")  # DENY for a standalone app
+
     def _send_json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -1126,6 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("WWW-Authenticate", 'Bearer realm="visionkb-webui"')
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -1143,6 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         if session_cookie:
             self.send_header("Set-Cookie", session_cookie)
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(data)
 
@@ -1156,6 +1175,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
