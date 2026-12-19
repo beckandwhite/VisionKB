@@ -9,8 +9,8 @@ producers, such as work5.py, run separately.
 import argparse
 import fcntl
 import json
+import logging
 import os
-import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -25,6 +25,13 @@ import work4
 ROOT = Path(__file__).resolve().parent
 LOCK_NAME = ".pipeline.lock"
 HANDLERS = {"work1": work1.run, "work2": work2.run, "work3": work3.run, "work4": work4.run}
+
+# Operational logger for the pipeline runner (issue #147). Configured in main()
+# with the same format frontend.py uses, so the run's progress, warnings and
+# task errors land in `docker compose logs backend` -- and in local runs -- as
+# levelled, time-stamped lines an operator can grep. `logging` is stdlib, so
+# this adds no dependency.
+log = logging.getLogger("backend")
 
 
 def list_images(directory, extensions):
@@ -108,17 +115,17 @@ def run_task(source, task, work, config, worker_id):
         return True, time.monotonic() - started
     except Exception as exc:
         tracker.fail_task(task, error=exc)
-        print("    {}: {}".format(work["name"], exc), file=sys.stderr)
+        log.error("%s: %s", work["name"], exc)
         return False, time.monotonic() - started
 
 
 def print_work_progress(per_source, processed_by_work, to_process_by_work, all_tracked_by_work):
-    print("Per-work progress:", flush=True)
+    log.info("Per-work progress:")
     for name in per_source:
         done = processed_by_work.get(name, 0)
         remaining = to_process_by_work.get(name, 0)
         total = all_tracked_by_work.get(name, 0)
-        print(f"   {name}: [{done}/{remaining}] of {total}", flush=True)
+        log.info("%s: [%d/%d] of %d", name, done, remaining, total)
 
 
 def save_progress(config, sources, tasks, count_limit, total, new_count, processed, errors, status):
@@ -139,7 +146,7 @@ def run(args):
     _env, config = config_loader.resolve_environment(args.env, source_dir=args.screenshot_dir)
     lock = acquire_lock(config["env_dir"] / LOCK_NAME, args.wait)
     if lock is None:
-        print(f"Another pipeline run is active for {args.env}.", file=sys.stderr)
+        log.warning("Another pipeline run is active for %s.", args.env)
         return 0
     try:
         source_dir = (
@@ -149,7 +156,7 @@ def run(args):
         )
         images = list_images(source_dir, set(config["supported_images"]))
         for warning in source_dir_warnings(source_dir, images):
-            print(f"WARNING: {warning}", file=sys.stderr, flush=True)
+            log.warning(warning)
         payload = tracker.load_registry(config["tracker_path"])
         sources, tasks = payload["sources"], payload["tasks"]
         new_count, _total = tracker.reconcile(source_dir, set(config["supported_images"]), sources)
@@ -160,9 +167,8 @@ def run(args):
         ]
         tracker.ensure_tasks(sources, tasks, per_source)
         count_limit = config["processed_limit"] if args.count is None else args.count
-        print(
-            f"Using environment: {args.env or '.workspace'} (pass -env ENV to select another)",
-            flush=True,
+        log.info(
+            "Using environment: %s (pass -env ENV to select another)", args.env or ".workspace"
         )
         save_progress(
             config, sources, tasks, count_limit, len(images), new_count, 0, 0, "reconciled"
@@ -198,9 +204,13 @@ def run(args):
                 filename = sources[source_key].get("filename", source_key)
                 retry_count = task.get("retry_count", 0)
                 retry_label = f" (retry #{retry_count})" if retry_count else ""
-                print(
-                    f"[{processed + 1}/{len(wanted)}] {task['work_name']}: {filename}{retry_label}",
-                    flush=True,
+                log.info(
+                    "[%d/%d] %s: %s%s",
+                    processed + 1,
+                    len(wanted),
+                    task["work_name"],
+                    filename,
+                    retry_label,
                 )
                 ok, elapsed = run_task(sources[source_key], task, work, config, worker_id)
                 processed += 1
@@ -220,7 +230,7 @@ def run(args):
                 print_work_progress(
                     per_source, processed_by_work, to_process_by_work, all_tracked_by_work
                 )
-                print("      {} ({:.3f}s)".format("error" if not ok else "ok", elapsed), flush=True)
+                log.info("%s (%.3fs)", "error" if not ok else "ok", elapsed)
         save_progress(
             config,
             sources,
@@ -233,7 +243,7 @@ def run(args):
             "deadline-reached" if deadline and datetime.now() >= deadline else "completed",
         )
         print_work_progress(per_source, processed_by_work, to_process_by_work, all_tracked_by_work)
-        print(f"Done. {processed} task(s), {errors} error(s).")
+        log.info("Done. %d task(s), %d error(s).", processed, errors)
         return 0
     finally:
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -257,6 +267,10 @@ def resolve_deadline(value):
 
 
 def main():
+    # Level the operational trail first: everything below -- progress, warnings,
+    # task errors and the run summary -- gets a timestamp and a level, in the
+    # same format frontend.py uses (issue #147). `logging` is stdlib.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="Generic picture work queue")
     parser.add_argument(
         "-env",

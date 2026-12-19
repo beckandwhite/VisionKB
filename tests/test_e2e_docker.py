@@ -243,7 +243,11 @@ def test_containers_run_as_non_root(stack):
 
 
 def test_backend_container_processes_image_end_to_end(stack, pipeline_run, ollama):
-    assert "Done." in pipeline_run.stdout, pipeline_run.stdout
+    # The runner's trail is levelled logging (issue #147), which the default
+    # handler writes to stderr; check both streams so the summary is found
+    # whichever one carries it.
+    output = pipeline_run.stdout + pipeline_run.stderr
+    assert "Done." in output, output
 
     # The pipeline reached the (fake) Ollama over host.docker.internal with the image
     # attached, for both enabled vision works.
@@ -270,7 +274,8 @@ def test_backend_container_processes_image_end_to_end(stack, pipeline_run, ollam
 def test_second_backend_pass_is_idempotent(stack, pipeline_run, ollama):
     calls_before = len(ollama.generate_calls)
     again = stack.compose("run", "--rm", "--no-deps", "backend")
-    assert "0 task(s)" in again.stdout, again.stdout
+    output = again.stdout + again.stderr
+    assert "0 task(s)" in output, output
     assert len(ollama.generate_calls) == calls_before
 
 
