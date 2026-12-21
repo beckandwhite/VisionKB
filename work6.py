@@ -13,7 +13,6 @@ so a "word pair next to each other" means adjacent after stop-removal.
 """
 
 import argparse
-import json
 import os
 import sys
 import uuid
@@ -22,6 +21,7 @@ from datetime import UTC, datetime
 
 import config_loader
 import io_util
+from io_util import load_answers
 from text_fold import NAME_TOKENS, fold
 
 NAME = "work6"
@@ -130,21 +130,6 @@ DEFAULT_STOPWORDS = {
     "ez",
     "a/az",
 }
-
-
-def load_answers(path):
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            out = rec.get("output")
-            if isinstance(out, dict) and out.get("answer"):
-                yield out["answer"]
 
 
 def tokenize(text, stopwords):

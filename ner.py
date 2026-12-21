@@ -11,6 +11,7 @@ import re
 import sys
 from collections import defaultdict
 
+from io_util import load_answers
 from text_fold import NAME_TOKENS, fold, has_diacritic, pick_display
 
 try:
@@ -358,18 +359,6 @@ def merge_people(groups):
         entry["variants"].update(e["variants"])
         entry["count"] += e["count"]
     return [to_record(e["variants"], e["count"], "Person") for e in bucket.values()]
-
-
-def load_answers(path):
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            rec = json.loads(line)
-            out = rec.get("output")
-            if isinstance(out, dict) and out.get("answer"):
-                yield out["answer"]
 
 
 ORGLOC_NOISE = {
