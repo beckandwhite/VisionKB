@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 CORE_MODULES = [
     "backend",
     "frontend",
+    "viewdata",
     "config_loader",
     "tracker",
     "work_common",
