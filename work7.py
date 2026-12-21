@@ -42,7 +42,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import config_loader
-from io_util import atomic_write_json, atomic_write_jsonl
+from io_util import atomic_write_json, atomic_write_jsonl, load_answers
 from text_fold import NAME_TOKENS, fold, has_diacritic, pick_display
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -365,24 +365,6 @@ def ortho_merge(entities):
 # ----------------------------------------------------------------------------
 # AKA proposers (auto-propose; human confirms).  All read the free-text answers.
 # ----------------------------------------------------------------------------
-
-
-def load_answers(path):
-    """Yield answer strings from a work1_generic.jsonl (or a .answers.jsonl)."""
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            out = rec.get("output")
-            if isinstance(out, dict) and out.get("answer"):
-                yield out["answer"]
-            elif isinstance(out, str) and out:
-                yield out
 
 
 # "X - Y" (dash) and "X -> Y" (arrow): the clearest "X is also Y / maps to Y"

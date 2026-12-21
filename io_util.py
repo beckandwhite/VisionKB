@@ -1,4 +1,4 @@
-"""io_util.py -- the one atomic-write helper for the whole pipeline.
+"""io_util.py -- the pipeline's one IO-helper home.
 
 Writing a JSON/JSONL artifact the safe way means: write to a *unique* temp file
 in the target's directory, close it, then ``os.replace`` it over the target.
@@ -15,6 +15,10 @@ happen, and collapses the five hand-rolled copies --
 ``tracker.save_tracker``, ``config_loader._write_config``,
 ``work5.write_result``, ``work6.write_result``, and ``work7``'s
 ``atomic_write_json``/``atomic_write_jsonl`` -- into one implementation.
+
+Reading JSONL artifacts is consolidated here too: the triplicated (and drifted)
+``load_answers`` that lived in ``ner.py``, ``work6.py`` and ``work7.py`` now
+lives in this module as a single tolerant reader.
 
 Stdlib-only and Python 3.11-safe.
 """
@@ -68,3 +72,28 @@ def atomic_write_jsonl(path, records):
     """
     data = "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records)
     atomic_write(path, data)
+
+
+def load_answers(path):
+    """Yield answer strings from a work1_generic.jsonl (or an .answers.jsonl).
+
+    This is the one implementation, consolidated from the three drifted copies
+    that lived in ``ner.py``, ``work6.py`` and ``work7.py``. It adopts the
+    most-tolerant variant: malformed lines are skipped rather than crashing the
+    reader, and both a ``dict`` ``output`` with an ``answer`` key and a plain
+    ``str`` ``output`` are accepted.
+    """
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            out = rec.get("output")
+            if isinstance(out, dict) and out.get("answer"):
+                yield out["answer"]
+            elif isinstance(out, str) and out:
+                yield out
