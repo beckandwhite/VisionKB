@@ -467,8 +467,10 @@ def load_work_results():
                     source_key = record.get("source_key")
                     if source_key:
                         by_source[source_key] = record
-        except OSError:
-            pass
+        except FileNotFoundError:
+            pass  # layer not built yet -- normal on a fresh install
+        except OSError as exc:
+            log.warning("could not read %s: %s", path, exc)
         results[work.get("name")] = by_source
     return results
 
@@ -603,8 +605,10 @@ def load_annotations():
                 rec.pop("embedding_vector", None)
                 name = rec.get("filename") or "unknown"
                 by_name[name] = rec
-    except OSError:
-        pass
+    except FileNotFoundError:
+        pass  # artifact not built yet -- silent by design
+    except OSError as exc:
+        log.warning("could not read %s: %s", ANNOT_PATH, exc)
     return by_name
 
 
@@ -623,8 +627,10 @@ def load_wiki():
                     continue
                 name = rec.get("filename") or "unknown-{}".format(rec.get("sid", ""))
                 by_name[name] = rec
-    except OSError:
-        pass
+    except FileNotFoundError:
+        pass  # artifact not built yet -- silent by design
+    except OSError as exc:
+        log.warning("could not read %s: %s", WIKI_PATH, exc)
     return by_name
 
 
@@ -633,8 +639,13 @@ def load_tags_index():
     try:
         with open(TAGS_PATH, encoding="utf-8") as fh:
             return json.load(fh)
-    except (OSError, ValueError, TypeError):
-        return {"total_screenshots": 0, "unique_tags": 0, "top_tags": [], "edges": []}
+    except FileNotFoundError:
+        pass  # artifact not built yet -- silent by design
+    except OSError as exc:
+        log.warning("could not read %s: %s", TAGS_PATH, exc)
+    except (ValueError, TypeError) as exc:
+        log.warning("could not parse %s: %s", TAGS_PATH, exc)
+    return {"total_screenshots": 0, "unique_tags": 0, "top_tags": [], "edges": []}
 
 
 # ---------------------------------------------------------------------------

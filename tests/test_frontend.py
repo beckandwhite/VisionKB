@@ -29,7 +29,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -365,9 +365,8 @@ class TestMetricsRendering(unittest.TestCase):
 
     def test_thumb_path_confined_to_thumb_dir(self):
         # Issue #83 (CWE-22): ../ and absolute names must not escape THUMB_DIR.
-        import tempfile
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp:
             thumbs = Path(tmp) / "thumbs"
             thumbs.mkdir()
             (thumbs / "shot-1.jpg").write_bytes(b"jpg")
@@ -689,6 +688,125 @@ class TestBindPolicy(unittest.TestCase):
 
     def test_loopback_allowed_without_token(self):
         self.assertIsNone(self._run_main("127.0.0.1", with_token=False))
+
+
+class TestArtifactLoaderLogging(unittest.TestCase):
+    """The four artifact loaders must warn on unreadable/unparseable files (issue #148).
+
+    A missing artifact (first run / layer not built) stays silent: only a
+    FileNotFoundError is swallowed without a log line. Any other OSError, and a
+    corrupt-but-present tags_index.json, must emit exactly one WARNING carrying
+    the path and the reason, while the loaders still return their empty shapes.
+    """
+
+    def setUp(self):
+        self.cap = _Capture()
+        self.cap.setLevel(logging.DEBUG)
+        frontend.log.addHandler(self.cap)
+        self._old_level = frontend.log.level
+        frontend.log.setLevel(logging.DEBUG)
+
+    def tearDown(self):
+        frontend.log.setLevel(self._old_level)
+        frontend.log.removeHandler(self.cap)
+
+    def _warnings(self):
+        return [r for r in self.cap.records if r.levelno == logging.WARNING]
+
+    def _env_config(self, tmp):
+        (tmp / "result.jsonl").write_text(
+            json.dumps({"source_key": "sk1", "value": 1}) + "\n", encoding="utf-8"
+        )
+        return {
+            "env_dir": tmp,
+            "works": [{"name": "work1", "output": "jsonl", "result_file": "result.jsonl"}],
+        }
+
+    def test_missing_files_stay_silent(self):
+        with (
+            mock.patch.object(frontend, "ENV_CONFIG", None),
+            mock.patch.object(frontend, "ANNOT_PATH", "/nonexistent/annotations.jsonl"),
+            mock.patch.object(frontend, "WIKI_PATH", "/nonexistent/wiki.ndjson"),
+            mock.patch.object(frontend, "TAGS_PATH", "/nonexistent/tags_index.json"),
+        ):
+            self.assertEqual(frontend.load_work_results(), {})
+            self.assertEqual(frontend.load_annotations(), {})
+            self.assertEqual(frontend.load_wiki(), {})
+            self.assertEqual(frontend.load_tags_index(), {
+                "total_screenshots": 0, "unique_tags": 0, "top_tags": [], "edges": []})
+        self.assertEqual(self._warnings(), [], "a missing artifact must not warn")
+
+    def test_unreadable_work_results_warns_with_path_and_reason(self):
+
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "result.jsonl").mkdir()  # a directory where the artifact should be
+            config = {
+                "env_dir": tmp,
+                "works": [{"name": "work1", "output": "jsonl", "result_file": "result.jsonl"}],
+            }
+            with mock.patch.object(frontend, "ENV_CONFIG", config):
+                results = frontend.load_work_results()
+        self.assertEqual(results, {"work1": {}})
+        warnings = self._warnings()
+        self.assertEqual(len(warnings), 1)
+        message = warnings[0].getMessage()
+        self.assertIn("result.jsonl", message)
+
+    def test_unreadable_annotations_warns(self):
+
+        with TemporaryDirectory() as tmp:
+            annot = Path(tmp) / "annotations.jsonl"
+            annot.mkdir()  # a directory where the artifact should be
+            with mock.patch.object(frontend, "ANNOT_PATH", str(annot)):
+                self.assertEqual(frontend.load_annotations(), {})
+        self.assertEqual(len(self._warnings()), 1)
+        self.assertIn("annotations.jsonl", self._warnings()[0].getMessage())
+
+    def test_unreadable_wiki_warns(self):
+
+        with TemporaryDirectory() as tmp:
+            wiki = Path(tmp) / "wiki.ndjson"
+            wiki.mkdir()
+            with mock.patch.object(frontend, "WIKI_PATH", str(wiki)):
+                self.assertEqual(frontend.load_wiki(), {})
+        self.assertEqual(len(self._warnings()), 1)
+        self.assertIn("wiki.ndjson", self._warnings()[0].getMessage())
+
+    def test_corrupt_tags_index_warns_but_empty_shape_returned(self):
+        with NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            fh.write("{ this is not valid json")
+            path = fh.name
+        self.addCleanup(os.unlink, path)
+        with mock.patch.object(frontend, "TAGS_PATH", path):
+            result = frontend.load_tags_index()
+        self.assertEqual(result, {"total_screenshots": 0, "unique_tags": 0, "top_tags": [], "edges": []})
+        self.assertEqual(len(self._warnings()), 1)
+        self.assertTrue("tags_index" in self._warnings()[0].getMessage() or "could not parse" in self._warnings()[0].getMessage())
+
+    def test_readable_files_stay_silent(self):
+
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "annotations.jsonl").write_text(
+                json.dumps({"filename": "a.png", "text": "hi"}) + "\n", encoding="utf-8"
+            )
+            (tmp / "wiki.ndjson").write_text(
+                json.dumps({"filename": "a.png", "sid": 1}) + "\n", encoding="utf-8"
+            )
+            tags = tmp / "tags_index.json"
+            tags.write_text(json.dumps({"total_screenshots": 1}), encoding="utf-8")
+            with (
+                mock.patch.object(frontend, "ENV_CONFIG", self._env_config(tmp)),
+                mock.patch.object(frontend, "ANNOT_PATH", str(tmp / "annotations.jsonl")),
+                mock.patch.object(frontend, "WIKI_PATH", str(tmp / "wiki.ndjson")),
+                mock.patch.object(frontend, "TAGS_PATH", str(tags)),
+            ):
+                self.assertIn("work1", frontend.load_work_results())
+                self.assertEqual(frontend.load_annotations().get("a.png", {}).get("text"), "hi")
+                self.assertEqual(frontend.load_wiki().get("a.png", {}).get("sid"), 1)
+                self.assertEqual(frontend.load_tags_index()["total_screenshots"], 1)
+        self.assertEqual(self._warnings(), [], "healthy reads must not warn")
 
 
 if __name__ == "__main__":
