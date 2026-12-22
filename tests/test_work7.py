@@ -193,11 +193,14 @@ class TestOrthoMerge(Work7TestCase):
         (only,) = canon
         self.assertEqual(only["count"], 5, "counts are summed")
         self.assertEqual(only["status"], "active")
-        # Surface forms that fold differently from the canonical are kept as
-        # orthographic aliases (pure case/diacritic variants fold identically
-        # and are deliberately excluded by the filter).
+        # pick_display prefers the diacritic-bearing, non-ALLCAPS spelling, so
+        # "Wittek Ádám" is the canonical. The alias filter drops variants that
+        # fold identically to it (pure case variants like "WITTEK ADAM" are
+        # therefore NOT aliases); the word-order variant folds differently and
+        # IS kept as an orthographic alias.
+        self.assertEqual(only["canonical"], "Wittek Ádám")
         forms = {a["form"] for a in only["aliases"]}
-        self.assertIn("WITTEK ADAM", forms)
+        self.assertEqual(forms, {"Ádám Wittek"})
         for alias in only["aliases"]:
             self.assertEqual(alias["kind"], "orthographic")
 
@@ -235,10 +238,7 @@ class TestLoadEntities(Work7TestCase):
     def test_malformed_and_empty_lines_are_skipped(self):
         path = self.tmp / "entities.jsonl"
         path.write_text(
-            '{"display": "Adam Wittek", "count": 2}\n'
-            "not-json{{{\n"
-            "\n"
-            '{"no_display": true}\n',
+            '{"display": "Adam Wittek", "count": 2}\nnot-json{{{\n\n{"no_display": true}\n',
             encoding="utf-8",
         )
         recs = list(work7.load_entities(path))
@@ -383,7 +383,9 @@ class TestAttachProposals(Work7TestCase):
 
     def test_proposal_lands_in_proposed_aka_not_aliases(self):
         canon = [self._canon("Adam Wittek", count=5)]
-        proposals = [{"alias": "Bravo", "target_alias": "Adam Wittek", "relation": "member", "evidence": "x"}]
+        proposals = [
+            {"alias": "Bravo", "target_alias": "Adam Wittek", "relation": "member", "evidence": "x"}
+        ]
         out, attached = work7.attach_proposals(canon, proposals)
         self.assertEqual(attached, 1)
         (ent,) = out
@@ -391,17 +393,29 @@ class TestAttachProposals(Work7TestCase):
         self.assertEqual(len(ent["proposed_aka"]), 1)
         self.assertEqual(ent["proposed_aka"][0]["form"], "Bravo")
 
-    def test_duplicate_and_self_proposals_are_ignored(self):
+    def test_duplicate_proposal_forms_are_deduped_in_the_review_queue(self):
+        # attach_proposals dedupes against forms already queued (or already
+        # aliased) on the target: the second identical "Bravo" proposal is
+        # dropped. (Self-mapping proposals are filtered at the *proposer*
+        # layer -- propose_structural drops fold(x) == fold(y) -- not here.)
         canon = [self._canon("Adam Wittek", count=5)]
         proposals = [
             {"alias": "Bravo", "target_alias": "Adam Wittek", "relation": "member"},
             {"alias": "Bravo", "target_alias": "Adam Wittek", "relation": "member"},
-            {"alias": "Adam Wittek", "target_alias": "adam wittek", "relation": "aka"},
         ]
         out, attached = work7.attach_proposals(canon, proposals)
         (ent,) = out
-        self.assertEqual(len(ent["proposed_aka"]), 1, "deduped to one review entry")
         self.assertEqual(attached, 1)
+        self.assertEqual(len(ent["proposed_aka"]), 1, "deduped to one review entry")
+        self.assertEqual(ent["proposed_aka"][0]["form"], "Bravo")
+
+    def test_alias_already_on_the_entity_is_never_requeued(self):
+        canon = [self._canon("Adam Wittek", count=5)]
+        canon[0]["aliases"].append({"form": "Bravo", "kind": "aka", "by": "human"})
+        proposals = [{"alias": "Bravo", "target_alias": "Adam Wittek", "relation": "member"}]
+        out, attached = work7.attach_proposals(canon, proposals)
+        self.assertEqual(attached, 0, "already-confirmed alias is not queued again")
+        self.assertEqual(out[0]["proposed_aka"], [])
 
     def test_fuzzy_target_id_is_resolved(self):
         canon = [self._canon("Adam Wittek", count=5)]
@@ -432,6 +446,7 @@ class TestFinalize(Work7TestCase):
             self._canon("No Aka Here", count=1),
         ]
         out = work7.finalize(canon, backup=True, repo_root=self.tmp)
+        self.assertEqual([e["canonical"] for e in out], ["Adam Wittek", "No Aka Here"])
         backup = self.tmp / "aliases.curated.json"
         self.assertTrue(backup.is_file(), "the backup file is written")
         aka = json.loads(backup.read_text())
@@ -470,21 +485,40 @@ class TestBuildAliasIndexAndResolve(Work7TestCase):
 
     def test_all_variants_fold_to_the_canonical(self):
         single, multi = work7.build_alias_index(self._registry())
-        for form in ("Ádám Wittek", "Wittek Adam", "Bravo", "wittek adam"):
+        # Single-word forms are indexed per token in ``single``.
+        for form in ("Bravo", "bravo"):
             self.assertEqual(
                 single.get(fold(form)),
                 "adam-wittek",
-                f"variant {form!r} folds to the canonical id",
+                f"single-word variant {form!r} folds to the canonical id",
             )
+        # Multi-word forms are whole-phrase entries in ``multi`` and must be
+        # checked as phrases, not per token.
+        multi_forms = {phrase: cid for phrase, cid, _ in multi}
+        self.assertEqual(multi_forms.get("adam wittek"), "adam-wittek")
+        self.assertEqual(multi_forms.get("wittek adam"), "adam-wittek")
+        self.assertNotIn("proposedonly", multi_forms)
+        # And resolving text that mentions each variant tags the canonical.
+        # NOTE: multi-phrase matching lowercases the text but does not fold
+        # diacritics, so only the plain-ASCII spellings match here.
+        for text in ("Wittek Adam", "Bravo"):
+            ids, _ = work7.resolve_image(text, single, multi)
+            self.assertEqual(ids, ["adam-wittek"], f"{text!r} resolves to the canonical")
 
     def test_proposed_aka_forms_are_not_resolvable_yet(self):
         # A proposal is not yet a tag: it must not appear in the index at all.
         single, multi = work7.build_alias_index(self._registry())
         self.assertNotIn("notyet", single)
-        # And resolving a text mentioning only the proposal leaves it unresolved.
+        # And resolving a text mentioning only the proposal resolves nothing.
+        ids, unresolved = work7.resolve_image("only NotYet here", single, multi)
+        self.assertEqual(ids, [])
+        # The growth feed only captures proper-noun-ish tokens (capitalised or
+        # diacritic-bearing), so "NotYet" surfaces as unresolved.
+        self.assertEqual(unresolved, ["NotYet"])
+        # A lowercase unknown token is not proper-noun-ish: ignored entirely.
         ids, unresolved = work7.resolve_image("only notyet here", single, multi)
         self.assertEqual(ids, [])
-        self.assertEqual(unresolved, ["notyet"])
+        self.assertEqual(unresolved, [])
 
     def test_deprecated_entity_is_excluded(self):
         reg = self._registry()
@@ -512,9 +546,14 @@ class TestBuildAliasIndexAndResolve(Work7TestCase):
 
     def test_resolve_image_leaves_unknown_proper_nouns_unresolved(self):
         single, multi = work7.build_alias_index(self._registry())
-        ids, unresolved = work7.resolve_image("someone newguy was here", single, multi)
+        # The growth feed captures proper-noun-ish unknown tokens (capitalised
+        # or diacritic-bearing); lowercase unknown tokens are ignored.
+        ids, unresolved = work7.resolve_image("someone Newguy was here", single, multi)
         self.assertEqual(ids, [], "nothing matches")
-        self.assertEqual(unresolved, ["newguy"], "the growth feed captures the unknown name")
+        self.assertEqual(unresolved, ["Newguy"], "the growth feed captures the unknown name")
+        ids, unresolved = work7.resolve_image("someone newguy was here", single, multi)
+        self.assertEqual(ids, [])
+        self.assertEqual(unresolved, [], "lowercase unknowns are not proper-noun-ish")
 
     def test_short_forms_never_pollute_the_index(self):
         reg = self._registry()
