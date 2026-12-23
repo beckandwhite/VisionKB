@@ -7,7 +7,7 @@ WORKDIR /app
 # config_loader and tracker both `import io_util` (atomic writes / path helpers),
 # so it must be copied too -- omitting it exits the container at import time,
 # which a liveness probe can't tell apart from a hung one (issue #90).
-COPY frontend.py config_loader.py tracker.py io_util.py ./
+COPY frontend.py viewdata.py config_loader.py tracker.py io_util.py ./
 COPY config.template.json ./
 # Every static asset index.html loads; a missing one renders that tab empty.
 COPY index.html app.js style.css tagforge.js telemetry.js feedback.js setup.js ./

@@ -37,6 +37,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import frontend  # noqa: E402
+import viewdata  # noqa: E402
 
 
 class _Capture(logging.Handler):
@@ -200,9 +201,9 @@ class TestHealthProbe(unittest.TestCase):
         # not 500 the probe -- the route never touches them.
         server = self._start_server()
         with (
-            mock.patch.object(frontend, "ENV_CONFIG", None),
-            mock.patch.object(frontend, "TRACKER_PATH", None),
-            mock.patch.object(frontend, "CONFIG_PATH", None),
+            mock.patch.object(viewdata.DATA, "env_config", None),
+            mock.patch.object(viewdata.DATA, "tracker_path", None),
+            mock.patch.object(viewdata.DATA, "config_path", None),
         ):
             status, body = self._get(server, "/health")
         self.assertEqual(status, 200, "a missing artifact must not 500 the probe")
@@ -286,7 +287,7 @@ class TestMetricsSurface(unittest.TestCase):
         # A missing tracker must not 500 the scrape -- the failed-task series degrades
         # to empty and the request-duration histogram is emitted regardless.
         server = self._start_server()
-        with mock.patch.object(frontend, "TRACKER_PATH", None):
+        with mock.patch.object(viewdata.DATA, "tracker_path", None):
             status, body, _ = self._get_text(server, "/metrics")
         self.assertEqual(status, 200, "a missing tracker must not 500 the scrape")
         self.assertIn("http_request_duration_seconds", body)
@@ -347,7 +348,7 @@ class TestMetricsRendering(unittest.TestCase):
     def test_render_metrics_degrades_to_empty_series_on_tracker_absence(self):
         # A tracker read that raises (here: an uninitialised path) degrades the
         # failed-task series to empty without raising.
-        with mock.patch.object(frontend, "TRACKER_PATH", None):
+        with mock.patch.object(viewdata.DATA, "tracker_path", None):
             body = frontend.render_metrics().decode("utf-8")
         self.assertNotIn("tasks_failed_total{", body)
         self.assertIn("# TYPE tasks_failed_total counter", body)
@@ -372,9 +373,10 @@ class TestMetricsRendering(unittest.TestCase):
             thumbs.mkdir()
             (thumbs / "shot-1.jpg").write_bytes(b"jpg")
             (Path(tmp) / "secret.jpg").write_bytes(b"secret")
-            with mock.patch.object(frontend, "THUMB_DIR", str(thumbs)):
+            with mock.patch.object(viewdata.DATA, "thumb_dir", str(thumbs)):
                 self.assertEqual(
-                    frontend._thumb_path_for("shot-1.png"), os.path.abspath(thumbs / "shot-1.jpg")
+                    viewdata.DATA._thumb_path_for("shot-1.png"),
+                    os.path.abspath(thumbs / "shot-1.jpg"),
                 )
                 for bad in (
                     "../secret.jpg",
@@ -386,7 +388,7 @@ class TestMetricsRendering(unittest.TestCase):
                     "",
                     None,
                 ):
-                    self.assertIsNone(frontend._thumb_path_for(bad), bad)
+                    self.assertIsNone(viewdata.DATA._thumb_path_for(bad), bad)
 
     def test_metric_label_escapes_injection(self):
         # A crafted path with a quote / backslash / newline must be escaped so it
@@ -533,7 +535,7 @@ class TestRouteAuth(unittest.TestCase):
         server = self._start()
         with (
             mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True),
-            mock.patch.object(frontend, "CONFIG_PATH", cfg),
+            mock.patch.object(viewdata.DATA, "config_path", cfg),
         ):
             self.assertEqual(
                 self._status(server, "/api/config", method="POST", body={"vision_model": "x"})[0],
@@ -558,7 +560,7 @@ class TestRouteAuth(unittest.TestCase):
         server = self._start()
         with (
             mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True),
-            mock.patch.object(frontend, "CONFIG_PATH", cfg),
+            mock.patch.object(viewdata.DATA, "config_path", cfg),
         ):
             status, _ = self._status(
                 server,
@@ -574,7 +576,7 @@ class TestRouteAuth(unittest.TestCase):
         server = self._start()
         with (
             mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True),
-            mock.patch.object(frontend, "CONFIG_PATH", cfg),
+            mock.patch.object(viewdata.DATA, "config_path", cfg),
         ):
             status, _ = self._status(
                 server, "/api/config", method="POST", body={"source_dir": ["/etc"]}, token="s3cr3t"
