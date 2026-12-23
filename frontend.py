@@ -44,8 +44,8 @@ Endpoints:
                                      {filename, work_name, last_error, last_error_at}
     GET /metrics                   -> Prometheus text-exposition (issue #92): a
                                       per-route http_request_duration_seconds
-                                      histogram + a per-work tasks_failed_total
-                                      counter. Unauthenticated; never raises.
+                                      histogram + a per-work tasks_in_error
+                                      gauge. Unauthenticated; never raises.
     GET /thumb/<file>             -> 320px thumbnail; ?original=1 -> full-res original
 
 Usage:
@@ -169,9 +169,12 @@ HEALTH_PROBE_PATHS = frozenset(
 #   * http_request_duration_seconds -- a per-route histogram accumulated in process.
 #     This is the one signal the tracker does NOT carry: per-request latency, as
 #     distinct from per-task latency.
-#   * tasks_failed_total -- a counter derived from the tracker's "error"-status
-#     tasks (the durable failed-task tally load_logs() surfaces).
-# The surface must *never* raise and must degrade to an empty failed-task series
+#   * tasks_in_error -- a gauge snapshotting the tasks currently in the tracker's
+#     "error" state (the current error backlog load_logs() surfaces), by work. It is
+#     a current-state gauge, NOT a cumulative failure counter (issue #182): a repaired
+#     task leaves the count and a work with no error tasks is emitted at 0, so the
+#     series never silently disappears.
+# The surface must *never* raise and must degrade to an empty error-backlog series
 # when the tracker is absent, so a scrape never reads 500 (an orchestrator would
 # read a 500 as "down"). It is unauthenticated, like the health probes, so a
 # scraper can reach it without a token.
@@ -232,21 +235,31 @@ def record_request_duration(route, seconds):
                 break
 
 
-def count_failed_tasks(tasks):
-    """Tally failed tasks by work_name from the tracker's task map.
+def count_tasks_in_error(tasks):
+    """Snapshot the current error backlog by work_name from the tracker's task map.
 
-    A task counts as failed when its status is ``"error"`` -- the state
+    Returns one entry per work name represented by a dictionary task: the value is
+    the number of that work's tasks whose status is ``"error"`` -- the state
     :func:`tracker.fail_task` sets -- which is exactly the view ``load_logs``
-    surfaces. An absent or empty tracker yields an empty mapping (the empty-series
-    degradation the issue requires), never an error; non-dict task values are
-    skipped defensively.
+    surfaces. A work present in the map but with no error tasks maps to ``0``, so a
+    repaired backlog never silently drops the work's series (issue #182). A task
+    contributes its ``work_name`` (or the ``unknown`` fallback when absent);
+    non-dict task values are ignored. An absent or empty task map yields an empty
+    mapping, never an error.
+
+    This is a *current-state* snapshot, not a cumulative failure counter: it is
+    exposed as a Prometheus gauge (see :func:`render_metrics`). Attempt history that
+    was never recorded is deliberately not reconstructed.
     """
     counts = {}
     for task in tasks.values():
-        if not isinstance(task, dict) or task.get("status") != "error":
+        if not isinstance(task, dict):
             continue
         work = task.get("work_name") or "unknown"
-        counts[work] = counts.get(work, 0) + 1
+        if work not in counts:
+            counts[work] = 0
+        if task.get("status") == "error":
+            counts[work] += 1
     return counts
 
 
@@ -259,12 +272,12 @@ def render_metrics(tasks=None):
     """Render the metrics surface as Prometheus text-exposition bytes.
 
     Emits the two series the issue requires -- a per-route
-    ``http_request_duration_seconds`` histogram and a per-work ``tasks_failed_total``
-    counter -- in the Prometheus text format, so any scraper can collect them.
+    ``http_request_duration_seconds`` histogram and a per-work ``tasks_in_error``
+    gauge -- in the Prometheus text format, so any scraper can collect them.
 
     ``tasks`` is the tracker's task map (a test may pass a fixed one); when omitted
     the live tracker is read via :func:`load_tracker`. The surface must *never*
-    raise: a failure reading the tracker degrades the failed-task series to empty
+    raise: a failure reading the tracker degrades the error-backlog series to empty
     (the "empty series on tracker absence" the issue requires), while the in-process
     request-duration histogram is emitted regardless.
     """
@@ -290,19 +303,22 @@ def render_metrics(tasks=None):
         lines.append(f'http_request_duration_seconds_sum{{route="{label}"}} {entry["sum"]:g}')
         lines.append(f'http_request_duration_seconds_count{{route="{label}"}} {total}')
 
-    lines.append("# HELP tasks_failed_total Tasks currently in the 'error' state, by work.")
-    lines.append("# TYPE tasks_failed_total counter")
-    failed = {}
+    lines.append(
+        "# HELP tasks_in_error Tasks currently in the 'error' state, by work "
+        "(current backlog, not cumulative failures)."
+    )
+    lines.append("# TYPE tasks_in_error gauge")
+    in_error = {}
     try:
         if tasks is None:
             _, tasks, _ = viewdata.DATA.load_tracker()
-        failed = count_failed_tasks(tasks or {})
+        in_error = count_tasks_in_error(tasks or {})
     except Exception:  # the metrics surface must never raise; see the docstring
-        # A tracker-read failure (e.g. an uninitialised path) degrades the failed-task
+        # A tracker-read failure (e.g. an uninitialised path) degrades the error-backlog
         # series to empty rather than 500ing the scrape.
-        log.debug("metrics: failed-task series degraded to empty", exc_info=True)
-    for work in sorted(failed):
-        lines.append(f'tasks_failed_total{{work="{work}"}} {failed[work]}')
+        log.debug("metrics: error-backlog series degraded to empty", exc_info=True)
+    for work in sorted(in_error):
+        lines.append(f'tasks_in_error{{work="{work}"}} {in_error[work]}')
 
     return ("\n".join(lines) + "\n").encode("utf-8")
 
@@ -605,7 +621,7 @@ class Handler(BaseHTTPRequestHandler):
     def _send_metrics(self):
         """Emit the Prometheus text-exposition body (issue #92); never raises.
 
-        ``render_metrics`` degrades the failed-task series to empty on a tracker
+        ``render_metrics`` degrades the error-backlog series to empty on a tracker
         read failure, so this is a pure 200 -- a scrape never reads 500.
         """
         body = render_metrics()
@@ -763,7 +779,7 @@ class Handler(BaseHTTPRequestHandler):
         # scraper must reach it without a token (a 401 would read as "unscrapable")
         # -- and, like them, it is routed to DEBUG (see log_message) so a tight scrape
         # loop never floods the operational log. It never raises and degrades to an
-        # empty failed-task series when the tracker is absent, so a scrape never
+        # empty error-backlog series when the tracker is absent, so a scrape never
         # reads 500 (which an orchestrator would read as "down").
         if path == METRICS_PATH:
             self._send_metrics()
