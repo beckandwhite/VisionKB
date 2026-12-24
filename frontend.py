@@ -194,24 +194,35 @@ METRICS_HISTOGRAM_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
 # The ThreadingHTTPServer serves each request on its own thread, so the in-process
 # histogram is guarded by a lock.
 _metrics_lock = threading.Lock()
-# route -> {"sum": float, "count": int, "buckets": [cumulative count per boundary]}
+# bounded route label -> {"sum": float, "count": int, "buckets": [cumulative count
+# per boundary]}. The label vocabulary is finite (issue #179): see ROUTE_LABELS,
+# assembled near STATIC_ASSETS below because it must track the router's real paths.
 _request_histogram = {}
 
 
 def _route_label(raw_path):
     """A bounded, stable route label for the request-duration histogram.
 
-    Fixed API/shell routes are labelled as-is, but the /thumb/ route carries a
-    per-file tail that would blow up label cardinality, so it collapses to its
-    /thumb/ prefix. A blank or malformed target collapses to "-" so a bad request
-    still lands in a bounded label rather than escaping the series.
+    The service has a finite router, so the label vocabulary is finite (issue
+    #179, CWE-400): the known API/shell/static/health/metrics paths are labelled
+    as-is, the /thumb/ route carries a per-file tail that would blow up label
+    cardinality so it collapses to its /thumb/ prefix, every other path
+    collapses to "/unknown", and a blank or malformed target collapses to "-" so
+    a bad request still lands in a bounded label rather than escaping the series.
+    Arbitrary attacker-supplied text never becomes a histogram key.
     """
     if not raw_path:
         return "-"
     path = str(raw_path).split("?", 1)[0]
+    if not path.startswith("/"):
+        # Not an origin-form request target (absolute-form URI, a bare "*", ...):
+        # malformed for this server, so it collapses to the bounded "-" label.
+        return "-"
     if path.startswith("/thumb/"):
         return "/thumb/"
-    return path or "-"
+    if path in ROUTE_LABELS:
+        return path
+    return "/unknown"
 
 
 def _metric_label(value):
@@ -223,10 +234,13 @@ def record_request_duration(route, seconds):
     """Accumulate one request-duration observation into the per-route histogram.
 
     Thread-safe. A non-finite or negative duration is ignored so a clock skew or a
-    bad read can never poison the series.
+    bad read can never poison the series. The route is canonicalised through
+    :func:`_route_label` before it is stored (issue #179), so direct callers
+    cannot bypass the bounded label vocabulary with an arbitrary path.
     """
     if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
         return
+    route = _route_label(route)
     with _metrics_lock:
         entry = _request_histogram.get(route)
         if entry is None:
@@ -427,6 +441,41 @@ STATIC_ASSETS = {
     "/setup.js": _JS,
     "/feedback.js": _JS,
 }
+
+# ---------------------------------------------------------------------------
+# Bounded histogram route vocabulary (issue #179, CWE-400).
+#
+# The router serves a finite set of paths, so the request-duration histogram's
+# label vocabulary is finite too: the known API/shell/static/health/metrics
+# paths keep their literal labels, /thumb/* collapses to /thumb/ (its per-file
+# tail would be unbounded), every other path collapses to /unknown, and an
+# absent or malformed request target collapses to "-". The sets are derived
+# from the same constants the router dispatches on, so the vocabulary tracks
+# the router. Canonicalisation is applied inside record_request_duration
+# itself, so arbitrary attacker-supplied text can never allocate a permanent
+# histogram key or inflate a /metrics scrape -- not even via a direct call.
+# ---------------------------------------------------------------------------
+_API_ROUTE_PATHS = frozenset(
+    {
+        "/api/config",
+        "/api/logs",
+        "/api/overview",
+        "/api/record",
+        "/api/tags",
+        "/api/telemetry",
+        "/api/timeline",
+        "/api/works",
+    }
+)
+
+# Every key the request-duration histogram can ever hold.
+ROUTE_LABELS = (
+    HEALTH_PROBE_PATHS
+    | frozenset({METRICS_PATH, "/", "/index.html"})
+    | frozenset(STATIC_ASSETS)
+    | _API_ROUTE_PATHS
+    | frozenset({"/thumb/", "/unknown", "-"})
+)
 
 
 # ---------------------------------------------------------------------------
