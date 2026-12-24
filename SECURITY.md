@@ -53,6 +53,49 @@ security report (above).
 
 This is an experimental project; only the latest `main` is supported.
 
+## WebUI access control
+
+The WebUI (`frontend.py`) serves screenshot-derived personal data (captions, OCR,
+entities, full-res image bytes) and a config-write surface that could redirect the
+vision pipeline. Its access control depends on whether the operator configured a
+shared secret ([#81](https://github.com/beckandwhite/VisionKB/issues/81)):
+
+**With `WEBUI_TOKEN` set** (LAN / reverse-proxy deployments):
+
+- Every `/api/*` and `/thumb/*` read route, and `POST /api/config`, require a
+  matching credential: an `Authorization: Bearer <token>` header, or a signed
+  `WEBUI_SESSION` cookie (HMAC-SHA256 over the token, stdlib only) issued when
+  the app shell is loaded.
+- Health/liveness probes and `GET /metrics` stay unauthenticated in every case
+  (an orchestrator or scraper must be able to reach them).
+- The request Host authority is *not* restricted in this mode: legitimate
+  non-loopback names (LAN hostnames, proxies) remain usable — authentication is
+  the boundary.
+
+**Without `WEBUI_TOKEN`** (single-operator local use):
+
+- The server is loopback-only by construction: `main()` refuses a non-loopback
+  bind without a shared secret.
+- The write surface is disabled: `POST /api/config` returns 401.
+- **Host-authority guard**
+  ([#178](https://github.com/beckandwhite/VisionKB/issues/178), CWE-346): before
+  any routing, the single `Host` header of every GET/POST request is parsed
+  strictly — with no DNS resolution — and must be an exact loopback authority:
+  `localhost`, an IPv4 literal in `127.0.0.0/8`, or a bracketed IPv6 `::1`, each
+  with an optional decimal port (1–65535). Missing, duplicate or malformed
+  authorities (userinfo, commas, whitespace, URL paths, wildcards, zone IDs,
+  unbracketed IPv6, alternate numeric IP encodings, invalid/out-of-range ports)
+  are refused with **400**; syntactically valid non-loopback hosts with **403** —
+  before any loader or writer runs and before any cookie is issued. This removes
+  the server-side prerequisite for DNS rebinding: a hostname that merely
+  *resolves* to loopback cannot address the server under an attacker's origin
+  and read screenshot-derived data as "same-origin".
+- Standard loopback health probes remain valid: they pass the guard and keep
+  their unauthenticated 200.
+
+The secret is read from the `WEBUI_TOKEN` environment variable (an empty value
+counts as unset); no secret is stored in the repository.
+
 ## Setup tab write route
 
 The Setup tab's **Edit Configuration** form (`POST /api/config`) writes changes to the
@@ -60,7 +103,11 @@ active environment's `config.json`. Security properties:
 
 - **Localhost-only.** The server binds to `127.0.0.1` by default — this route is not
   reachable from the network without an explicit `--host` override.
-- **No authentication.** This is a single-operator tool; the WebUI has no auth layer.
+- **Gated, and Host-guarded.** Without `WEBUI_TOKEN` this route is disabled (401).
+  With `WEBUI_TOKEN` set it requires a valid bearer/session credential (see
+  [WebUI access control](#webui-access-control)); the tokenless Host guard does
+  not apply there. In tokenless mode the request's Host authority must
+  additionally be an exact loopback literal (#178) before the route is reached.
 - **Allowlisted fields only.** The endpoint rejects unknown keys and wrong types
   (HTTP 400). `works[]` and `TAG_LIST` are not writable. Secrets (keys whose name
   contains `key`, `token`, or `secret`) are redacted in the GET response and cannot
