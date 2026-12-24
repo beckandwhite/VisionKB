@@ -142,6 +142,29 @@ def save_progress(config, sources, tasks, count_limit, total, new_count, process
     tracker.save_tracker(config["tracker_path"], {"sources": sources, "tasks": tasks, "runs": runs})
 
 
+def _ordered_pending_tasks(wanted, images):
+    """Flatten ``wanted`` into execution order for ``run``'s single task loop.
+
+    Groups the pending tasks by source once, then emits each source's tasks in
+    ``images`` (discovery, newest-first) order, preserving the ``wanted``
+    insertion order within a source. A path repeated in ``images`` emits its
+    source's tasks only once, and a task whose source is absent from ``images``
+    is skipped -- the same set the previous per-source selection executed,
+    without re-scanning the whole task map for every source (issue #176).
+    """
+    by_source = {}
+    for task in wanted:
+        by_source.setdefault(task["source_key"], []).append(task)
+    ordered = []
+    emitted = set()
+    for source_key in images:
+        if source_key in emitted:
+            continue
+        emitted.add(source_key)
+        ordered.extend(by_source.get(source_key, ()))
+    return ordered
+
+
 def run(args):
     _env, config = config_loader.resolve_environment(args.env, source_dir=args.screenshot_dir)
     lock = acquire_lock(config["env_dir"] / LOCK_NAME, args.wait)
@@ -174,7 +197,7 @@ def run(args):
             config, sources, tasks, count_limit, len(images), new_count, 0, 0, "reconciled"
         )
         wanted = tracker.pending_tasks(sources, tasks, per_source, stale_after_s=3600)
-        wanted_keys = {tracker.task_id(task["source_key"], task["work_name"]) for task in wanted}
+        pending = _ordered_pending_tasks(wanted, images)
         processed_by_work = {name: 0 for name in per_source}
         to_process_by_work = {name: 0 for name in per_source}
         all_tracked_by_work = {name: 0 for name in per_source}
@@ -188,49 +211,47 @@ def run(args):
         processed = errors = 0
         deadline = resolve_deadline(args.until)
         print_work_progress(per_source, processed_by_work, to_process_by_work, all_tracked_by_work)
-        for source_key in images:
+        for task in pending:
+            # Both budgets apply to every independent task, not per source: a
+            # failed attempt counts toward ``count_limit`` like a finished one,
+            # and a deadline crossed mid-task stops the next task of the same
+            # source from starting (issue #176). Zero stays unlimited.
             if count_limit and processed >= count_limit:
                 break
             if deadline and datetime.now() >= deadline:
                 break
-            source_tasks = [
-                task
-                for task in tasks.values()
-                if task["source_key"] == source_key
-                and tracker.task_id(source_key, task["work_name"]) in wanted_keys
-            ]
-            for task in source_tasks:
-                work = work_by_name(config, task["work_name"])
-                filename = sources[source_key].get("filename", source_key)
-                retry_count = task.get("retry_count", 0)
-                retry_label = f" (retry #{retry_count})" if retry_count else ""
-                log.info(
-                    "[%d/%d] %s: %s%s",
-                    processed + 1,
-                    len(wanted),
-                    task["work_name"],
-                    filename,
-                    retry_label,
-                )
-                ok, elapsed = run_task(sources[source_key], task, work, config, worker_id)
-                processed += 1
-                errors += int(not ok)
-                save_progress(
-                    config,
-                    sources,
-                    tasks,
-                    count_limit,
-                    len(images),
-                    new_count,
-                    processed,
-                    errors,
-                    "running",
-                )
-                processed_by_work[task["work_name"]] += 1
-                print_work_progress(
-                    per_source, processed_by_work, to_process_by_work, all_tracked_by_work
-                )
-                log.info("%s (%.3fs)", "error" if not ok else "ok", elapsed)
+            work = work_by_name(config, task["work_name"])
+            source_key = task["source_key"]
+            filename = sources[source_key].get("filename", source_key)
+            retry_count = task.get("retry_count", 0)
+            retry_label = f" (retry #{retry_count})" if retry_count else ""
+            log.info(
+                "[%d/%d] %s: %s%s",
+                processed + 1,
+                len(wanted),
+                task["work_name"],
+                filename,
+                retry_label,
+            )
+            ok, elapsed = run_task(sources[source_key], task, work, config, worker_id)
+            processed += 1
+            errors += int(not ok)
+            save_progress(
+                config,
+                sources,
+                tasks,
+                count_limit,
+                len(images),
+                new_count,
+                processed,
+                errors,
+                "running",
+            )
+            processed_by_work[task["work_name"]] += 1
+            print_work_progress(
+                per_source, processed_by_work, to_process_by_work, all_tracked_by_work
+            )
+            log.info("%s (%.3fs)", "error" if not ok else "ok", elapsed)
         save_progress(
             config,
             sources,
