@@ -234,11 +234,13 @@ def record_request_duration(route, seconds):
             _request_histogram[route] = entry
         entry["sum"] += float(seconds)
         entry["count"] += 1
+        # Buckets are cumulative: boundary i counts every observation <= boundary
+        # i. The boundaries ascend, so a single observation qualifies every larger
+        # boundary; never stop at an early boundary the observation exceeds, or a
+        # slow request would land in no finite bucket at all (issue #181).
         for i, boundary in enumerate(METRICS_HISTOGRAM_BUCKETS):
             if seconds <= boundary:
                 entry["buckets"][i] += 1
-            else:
-                break
 
 
 def count_failed_tasks(tasks):
