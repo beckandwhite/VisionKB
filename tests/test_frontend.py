@@ -26,6 +26,12 @@ ERROR and 4xx WARNING whatever the path -- a failed health/metrics probe is
 never hidden at DEBUG -- while successful polls keep the quiet DEBUG policy
 and the inherited log_error diagnostic emits ERROR.
 
+And request durations accumulate into *every* cumulative histogram bucket they
+qualify for (issue #181): the bucket vector is asserted numerically, because
+the pre-#181 loop broke out at the first boundary an observation exceeded,
+dropping any request slower than the smallest boundary into no finite bucket
+at all and misleading latency quantiles and threshold alerts.
+
 No Ollama or network dependency: a real ThreadingHTTPServer is bound to an ephemeral
 port for the per-request tests, and the banner is exercised by running main() with
 the server and config resolution mocked.
@@ -565,6 +571,117 @@ class TestMetricsRendering(unittest.TestCase):
         self.assertNotIn("\n", escaped, "a newline must never inject a new exposition line")
         self.assertIn('\\"', escaped, "a double quote must be backslash-escaped")
         self.assertIn("\\\\", escaped, "a backslash must be escaped")
+
+
+class TestHistogramBucketAccumulation(unittest.TestCase):
+    """Numerical regressions for the cumulative bucket vector (issue #181).
+
+    The storage contract is cumulative: bucket ``i`` holds the number of
+    observations <= ``METRICS_HISTOGRAM_BUCKETS[i]``. Because the boundaries
+    ascend, a single observation qualifies *every* boundary at or above it --
+    the pre-#181 loop broke out at the first boundary the observation exceeded,
+    so any request slower than 5 ms incremented no finite bucket at all. These
+    tests assert exact bucket vectors, not exposition-string presence.
+    """
+
+    def setUp(self):
+        # Isolate the in-process histogram so each test starts from empty and
+        # the suite's own route entries are restored afterwards.
+        saved = dict(frontend._request_histogram)
+        frontend._request_histogram.clear()
+        self.addCleanup(self._restore_histogram, saved)
+
+    @staticmethod
+    def _restore_histogram(saved):
+        frontend._request_histogram.clear()
+        frontend._request_histogram.update(saved)
+
+    def test_slow_observation_increments_all_qualifying_buckets(self):
+        # The synthetic 0.2-second observation: every boundary >= 0.25 (i.e.
+        # every bucket that can contain it) becomes 1; the smaller ones stay 0.
+        frontend.record_request_duration("/synthetic", 0.2)
+        entry = frontend._request_histogram["/synthetic"]
+        self.assertEqual(entry["count"], 1)
+        self.assertAlmostEqual(entry["sum"], 0.2)
+        self.assertEqual(
+            entry["buckets"],
+            [1 if boundary >= 0.25 else 0 for boundary in frontend.METRICS_HISTOGRAM_BUCKETS],
+        )
+        # The rendered surface must agree: finite buckets >= 0.25 are 1 and the
+        # infinite bucket equals the count.
+        body = frontend.render_metrics(tasks={}).decode("utf-8")
+        for boundary in frontend.METRICS_HISTOGRAM_BUCKETS:
+            count = 1 if boundary >= 0.25 else 0
+            line = (
+                f'http_request_duration_seconds_bucket{{le="{frontend._fmt_le(boundary)}",'
+                f'route="/synthetic"}} {count}'
+            )
+            self.assertIn(line, body)
+        self.assertIn('http_request_duration_seconds_bucket{le="Inf",route="/synthetic"} 1', body)
+
+    def test_bucket_vector_equals_observations_le_boundary(self):
+        # For observations [0, 0.005, 0.006, 0.2, 10, 11], every finite bucket
+        # equals the number of observations <= its boundary; count is 6 and the
+        # sum matches the observations.
+        observations = [0, 0.005, 0.006, 0.2, 10, 11]
+        for observation in observations:
+            frontend.record_request_duration("/sweep", observation)
+        entry = frontend._request_histogram["/sweep"]
+        self.assertEqual(
+            entry["buckets"],
+            [
+                sum(1 for obs in observations if obs <= boundary)
+                for boundary in frontend.METRICS_HISTOGRAM_BUCKETS
+            ],
+        )
+        self.assertEqual(
+            entry["buckets"],
+            [2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5],
+            "hard-coded expectation guards the cumulative contract itself",
+        )
+        self.assertEqual(entry["count"], 6)
+        self.assertAlmostEqual(entry["sum"], sum(observations))
+
+    def test_exact_boundary_is_inclusive(self):
+        # An observation exactly on a boundary belongs in that bucket and every
+        # larger one (inclusive le semantics).
+        frontend.record_request_duration("/exact", 0.25)
+        entry = frontend._request_histogram["/exact"]
+        self.assertEqual(entry["buckets"], [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1])
+        self.assertEqual(entry["count"], 1)
+        self.assertAlmostEqual(entry["sum"], 0.25)
+
+    def test_observation_above_max_boundary_still_counts(self):
+        # Above the largest finite boundary (10 s) the observation still
+        # increments count/sum -- and the rendered infinite bucket, which is
+        # emitted from the count -- but no finite bucket.
+        frontend.record_request_duration("/above-max", 11)
+        entry = frontend._request_histogram["/above-max"]
+        self.assertEqual(entry["buckets"], [0] * len(frontend.METRICS_HISTOGRAM_BUCKETS))
+        self.assertEqual(entry["count"], 1)
+        self.assertAlmostEqual(entry["sum"], 11)
+        body = frontend.render_metrics(tasks={}).decode("utf-8")
+        self.assertIn('http_request_duration_seconds_bucket{le="Inf",route="/above-max"} 1', body)
+        self.assertIn('http_request_duration_seconds_count{route="/above-max"} 1', body)
+
+    def test_invalid_durations_remain_ignored(self):
+        # Negative, non-finite and non-numeric durations are ignored (the
+        # pre-#181 guard, unchanged): no entry is created for a route that has
+        # only seen invalid observations, and an existing entry is untouched.
+        ignored = (-0.5, float("nan"), float("inf"), "0.1", None)
+        for bad in ignored:
+            frontend.record_request_duration("/never-created", bad)
+            self.assertNotIn("/never-created", frontend._request_histogram)
+        frontend.record_request_duration("/guarded", 0.1)
+        entry = frontend._request_histogram["/guarded"]
+        snapshot = (entry["sum"], entry["count"], list(entry["buckets"]))
+        for bad in ignored:
+            frontend.record_request_duration("/guarded", bad)
+        self.assertEqual(
+            (entry["sum"], entry["count"], list(entry["buckets"])),
+            snapshot,
+            "an invalid observation must not move sum, count or any bucket",
+        )
 
 
 class TestAccessControlHelpers(unittest.TestCase):
