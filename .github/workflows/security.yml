@@ -28,6 +28,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements-dev.txt
+            requirements.lock
+            .github/workflows/security.yml
       - name: install
         run: pip install 'bandit[sarif]==1.7.10'
       - name: bandit
@@ -73,6 +78,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements-dev.txt
+            requirements.lock
+            .github/workflows/security.yml
       - name: install pip-audit
         run: pip install 'pip-audit==2.10.1'
       - name: audit dependencies
