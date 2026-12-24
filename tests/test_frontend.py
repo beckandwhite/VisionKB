@@ -32,6 +32,12 @@ the pre-#181 loop broke out at the first boundary an observation exceeded,
 dropping any request slower than the smallest boundary into no finite bucket
 at all and misleading latency quantiles and threshold alerts.
 
+And the histogram's label vocabulary is finite (issue #179, CWE-400): every
+request path -- including unauthenticated rejections, which the handler
+records in its finally -- canonicalises into a bounded set of real route
+labels, so arbitrary attacker-supplied paths can never allocate permanent
+histogram keys or inflate a /metrics scrape.
+
 No Ollama or network dependency: a real ThreadingHTTPServer is bound to an ephemeral
 port for the per-request tests, and the banner is exercised by running main() with
 the server and config resolution mocked.
@@ -41,6 +47,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import threading
@@ -582,6 +589,10 @@ class TestHistogramBucketAccumulation(unittest.TestCase):
     the pre-#181 loop broke out at the first boundary the observation exceeded,
     so any request slower than 5 ms incremented no finite bucket at all. These
     tests assert exact bucket vectors, not exposition-string presence.
+
+    The recorded routes are real router paths: since issue #179 every path is
+    canonicalised into the finite ROUTE_LABELS vocabulary inside
+    record_request_duration, so an arbitrary label would collapse to /unknown.
     """
 
     def setUp(self):
@@ -599,8 +610,8 @@ class TestHistogramBucketAccumulation(unittest.TestCase):
     def test_slow_observation_increments_all_qualifying_buckets(self):
         # The synthetic 0.2-second observation: every boundary >= 0.25 (i.e.
         # every bucket that can contain it) becomes 1; the smaller ones stay 0.
-        frontend.record_request_duration("/synthetic", 0.2)
-        entry = frontend._request_histogram["/synthetic"]
+        frontend.record_request_duration("/api/overview", 0.2)
+        entry = frontend._request_histogram["/api/overview"]
         self.assertEqual(entry["count"], 1)
         self.assertAlmostEqual(entry["sum"], 0.2)
         self.assertEqual(
@@ -614,10 +625,12 @@ class TestHistogramBucketAccumulation(unittest.TestCase):
             count = 1 if boundary >= 0.25 else 0
             line = (
                 f'http_request_duration_seconds_bucket{{le="{frontend._fmt_le(boundary)}",'
-                f'route="/synthetic"}} {count}'
+                f'route="/api/overview"}} {count}'
             )
             self.assertIn(line, body)
-        self.assertIn('http_request_duration_seconds_bucket{le="Inf",route="/synthetic"} 1', body)
+        self.assertIn(
+            'http_request_duration_seconds_bucket{le="Inf",route="/api/overview"} 1', body
+        )
 
     def test_bucket_vector_equals_observations_le_boundary(self):
         # For observations [0, 0.005, 0.006, 0.2, 10, 11], every finite bucket
@@ -625,8 +638,8 @@ class TestHistogramBucketAccumulation(unittest.TestCase):
         # sum matches the observations.
         observations = [0, 0.005, 0.006, 0.2, 10, 11]
         for observation in observations:
-            frontend.record_request_duration("/sweep", observation)
-        entry = frontend._request_histogram["/sweep"]
+            frontend.record_request_duration("/api/timeline", observation)
+        entry = frontend._request_histogram["/api/timeline"]
         self.assertEqual(
             entry["buckets"],
             [
@@ -645,8 +658,8 @@ class TestHistogramBucketAccumulation(unittest.TestCase):
     def test_exact_boundary_is_inclusive(self):
         # An observation exactly on a boundary belongs in that bucket and every
         # larger one (inclusive le semantics).
-        frontend.record_request_duration("/exact", 0.25)
-        entry = frontend._request_histogram["/exact"]
+        frontend.record_request_duration("/api/record", 0.25)
+        entry = frontend._request_histogram["/api/record"]
         self.assertEqual(entry["buckets"], [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1])
         self.assertEqual(entry["count"], 1)
         self.assertAlmostEqual(entry["sum"], 0.25)
@@ -655,14 +668,16 @@ class TestHistogramBucketAccumulation(unittest.TestCase):
         # Above the largest finite boundary (10 s) the observation still
         # increments count/sum -- and the rendered infinite bucket, which is
         # emitted from the count -- but no finite bucket.
-        frontend.record_request_duration("/above-max", 11)
-        entry = frontend._request_histogram["/above-max"]
+        frontend.record_request_duration("/api/telemetry", 11)
+        entry = frontend._request_histogram["/api/telemetry"]
         self.assertEqual(entry["buckets"], [0] * len(frontend.METRICS_HISTOGRAM_BUCKETS))
         self.assertEqual(entry["count"], 1)
         self.assertAlmostEqual(entry["sum"], 11)
         body = frontend.render_metrics(tasks={}).decode("utf-8")
-        self.assertIn('http_request_duration_seconds_bucket{le="Inf",route="/above-max"} 1', body)
-        self.assertIn('http_request_duration_seconds_count{route="/above-max"} 1', body)
+        self.assertIn(
+            'http_request_duration_seconds_bucket{le="Inf",route="/api/telemetry"} 1', body
+        )
+        self.assertIn('http_request_duration_seconds_count{route="/api/telemetry"} 1', body)
 
     def test_invalid_durations_remain_ignored(self):
         # Negative, non-finite and non-numeric durations are ignored (the
@@ -670,18 +685,173 @@ class TestHistogramBucketAccumulation(unittest.TestCase):
         # only seen invalid observations, and an existing entry is untouched.
         ignored = (-0.5, float("nan"), float("inf"), "0.1", None)
         for bad in ignored:
-            frontend.record_request_duration("/never-created", bad)
-            self.assertNotIn("/never-created", frontend._request_histogram)
-        frontend.record_request_duration("/guarded", 0.1)
-        entry = frontend._request_histogram["/guarded"]
+            frontend.record_request_duration("/api/logs", bad)
+            self.assertNotIn("/api/logs", frontend._request_histogram)
+        frontend.record_request_duration("/api/works", 0.1)
+        entry = frontend._request_histogram["/api/works"]
         snapshot = (entry["sum"], entry["count"], list(entry["buckets"]))
         for bad in ignored:
-            frontend.record_request_duration("/guarded", bad)
+            frontend.record_request_duration("/api/works", bad)
         self.assertEqual(
             (entry["sum"], entry["count"], list(entry["buckets"])),
             snapshot,
             "an invalid observation must not move sum, count or any bucket",
         )
+
+
+class TestRouteLabelCardinality(unittest.TestCase):
+    """The histogram label vocabulary is finite (issue #179, CWE-400).
+
+    Unauthenticated request paths used to become permanent histogram keys:
+    every unique /api/<arbitrary> request allocated a new entry (the handler
+    records in its finally, even for a rejected 401), memory was never
+    reclaimed, and each /metrics scrape copied, sorted and serialised the
+    growing map -- an unauthenticated resource-exhaustion amplifier. The fix
+    maps every request path into a finite vocabulary -- the known route
+    labels, /thumb/, /unknown and "-" -- inside both the HTTP observation
+    path and record_request_duration itself, so a direct caller cannot
+    bypass the bound. These tests assert exact aggregate counts and finite
+    key membership, never timing or memory thresholds.
+    """
+
+    def setUp(self):
+        # Isolate the in-process histogram so each test starts from empty and
+        # the suite's own route entries are restored afterwards.
+        saved = dict(frontend._request_histogram)
+        frontend._request_histogram.clear()
+        self.addCleanup(self._restore_histogram, saved)
+
+    @staticmethod
+    def _restore_histogram(saved):
+        frontend._request_histogram.clear()
+        frontend._request_histogram.update(saved)
+
+    def _start_server(self):
+        server = frontend.ThreadingHTTPServer(("127.0.0.1", 0), frontend.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_stop)
+        return server
+
+    def test_two_thousand_distinct_direct_paths_stay_bounded(self):
+        # The acceptance-criteria floor: 2,000 distinct attacker paths fed
+        # directly through record_request_duration collapse into the single
+        # /unknown label -- one aggregate entry, no per-path keys, and the
+        # duration still accumulates (0.25 s is exact in binary floating
+        # point, so the sum is asserted exactly).
+        for i in range(2000):
+            frontend.record_request_duration(f"/api/unique-audit-{i}", 0.25)
+        self.assertEqual(set(frontend._request_histogram), {"/unknown"})
+        entry = frontend._request_histogram["/unknown"]
+        self.assertEqual(entry["count"], 2000)
+        self.assertEqual(entry["sum"], 500.0)
+        self.assertNotIn("/api/unique-audit-0", frontend._request_histogram)
+        self.assertNotIn("/api/unique-audit-1999", frontend._request_histogram)
+
+    def test_known_routes_and_thumb_keep_their_labels(self):
+        # Known route labels retain their current meaning: real routes are
+        # labelled as-is (query stripped), /thumb/* aggregates to /thumb/,
+        # unknown paths collapse to /unknown, and blank or malformed targets
+        # (including a non-origin-form absolute-form URI) collapse to "-".
+        self.assertEqual(frontend._route_label("/api/overview?work=work1"), "/api/overview")
+        self.assertEqual(frontend._route_label("/api/tags"), "/api/tags")
+        self.assertEqual(frontend._route_label("/metrics"), "/metrics")
+        self.assertEqual(frontend._route_label("/health"), "/health")
+        self.assertEqual(frontend._route_label("/app.js"), "/app.js")
+        self.assertEqual(frontend._route_label("/"), "/")
+        self.assertEqual(frontend._route_label("/index.html"), "/index.html")
+        self.assertEqual(frontend._route_label("/thumb/abc123.jpg?original=1"), "/thumb/")
+        self.assertEqual(frontend._route_label("/api/no-such-route"), "/unknown")
+        self.assertEqual(frontend._route_label("/nope?x=1"), "/unknown")
+        self.assertEqual(frontend._route_label(""), "-")
+        self.assertEqual(frontend._route_label(None), "-")
+        self.assertEqual(frontend._route_label("http://127.0.0.1/api/tags"), "-")
+
+    def test_direct_call_cannot_bypass_the_bound(self):
+        # record_request_duration canonicalises internally: a known route
+        # keeps its literal label, arbitrary route text lands in /unknown,
+        # and a non-string target lands in "-".
+        frontend.record_request_duration("/api/overview", 0.1)
+        frontend.record_request_duration("/whatever-auditor-1", 0.1)
+        frontend.record_request_duration("/whatever-auditor-2", 0.1)
+        frontend.record_request_duration(123, 0.1)
+        self.assertEqual(set(frontend._request_histogram), {"/api/overview", "/unknown", "-"})
+        self.assertEqual(frontend._request_histogram["/api/overview"]["count"], 1)
+        self.assertEqual(frontend._request_histogram["/unknown"]["count"], 2)
+        self.assertEqual(frontend._request_histogram["-"]["count"], 1)
+
+    def test_http_rejections_aggregate_into_unknown(self):
+        # The issue's reproduction over a real server: distinct unauthenticated
+        # /api/ paths (all 401) and unknown paths (all 404) leave no raw path
+        # in the map or in the /metrics scrape; the rejections aggregate under
+        # /unknown. One persistent connection keeps the observation order
+        # deterministic: each request is fully recorded (the handler's finally)
+        # before the next one is served, and the scrape's own request is
+        # recorded only after its body has been rendered.
+        server = self._start_server()
+        with mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            self.addCleanup(conn.close)
+            rejected = 0
+            for i in range(15):
+                conn.request("GET", f"/api/unique-audit-{i}")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 401)
+                resp.read()
+                rejected += 1
+            for i in range(10):
+                conn.request("GET", f"/nope-unique-audit-{i}")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 404)
+                resp.read()
+                rejected += 1
+            conn.request("GET", "/metrics")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+        # No raw attacker path survives as a histogram key or in the scrape.
+        for i in range(15):
+            self.assertNotIn(f"/api/unique-audit-{i}", frontend._request_histogram)
+        for i in range(10):
+            self.assertNotIn(f"/nope-unique-audit-{i}", body)
+        # Every retained key is a member of the finite vocabulary ...
+        self.assertTrue(set(frontend._request_histogram) <= set(frontend.ROUTE_LABELS))
+        # ... the rejected requests aggregate under /unknown with an exact
+        # count, and the scrape body carries exactly that one label.
+        labels = set(re.findall(r'route="([^"]*)"', body))
+        self.assertEqual(labels, {"/unknown"})
+        self.assertIn(f'http_request_duration_seconds_count{{route="/unknown"}} {rejected}', body)
+        self.assertEqual(frontend._request_histogram["/unknown"]["count"], rejected)
+
+    def test_http_thumb_rejections_aggregate_into_thumb_label(self):
+        # /thumb/* keeps its aggregated label even for rejected requests: the
+        # per-file tail never becomes a key, and the rejections aggregate under
+        # /thumb/ with an exact count.
+        server = self._start_server()
+        with mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            self.addCleanup(conn.close)
+            for i in range(8):
+                conn.request("GET", f"/thumb/unique-audit-{i}.jpg")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 401)
+                resp.read()
+            conn.request("GET", "/metrics")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+        for i in range(8):
+            self.assertNotIn(f"/thumb/unique-audit-{i}.jpg", frontend._request_histogram)
+        self.assertTrue(set(frontend._request_histogram) <= set(frontend.ROUTE_LABELS))
+        self.assertEqual(frontend._request_histogram["/thumb/"]["count"], 8)
+        labels = set(re.findall(r'route="([^"]*)"', body))
+        self.assertEqual(labels, {"/thumb/"})
 
 
 class TestAccessControlHelpers(unittest.TestCase):
