@@ -21,6 +21,11 @@ routing -- a pure parser plus real ephemeral-server GET/POST regressions with
 synthetic loaders (raw HTTP header control for missing/duplicate Host, never a
 client that silently repairs them).
 
+And failed requests are levelled by outcome (issue #185): 5xx access lines log
+ERROR and 4xx WARNING whatever the path -- a failed health/metrics probe is
+never hidden at DEBUG -- while successful polls keep the quiet DEBUG policy
+and the inherited log_error diagnostic emits ERROR.
+
 No Ollama or network dependency: a real ThreadingHTTPServer is bound to an ephemeral
 port for the per-request tests, and the banner is exercised by running main() with
 the server and config resolution mocked.
@@ -61,7 +66,13 @@ class _Capture(logging.Handler):
 
 
 class TestRequestLogging(unittest.TestCase):
-    """Handler.log_message must emit one bounded, levelled line per request."""
+    """Handler.log_message must emit one bounded, levelled line per request.
+
+    Issue #185: the severity follows the response status -- 5xx ERROR and 4xx
+    WARNING whatever the path (a failed probe is never hidden at DEBUG), while
+    successful polls keep the quiet DEBUG policy and other successes stay INFO.
+    The inherited log_error diagnostic likewise logs at ERROR.
+    """
 
     def setUp(self):
         self.cap = _Capture()
@@ -119,6 +130,154 @@ class TestRequestLogging(unittest.TestCase):
         info = [r for r in self.cap.records if r.levelno == logging.INFO]
         self.assertEqual(len(info), 1, "a single request produces exactly one bounded line")
         self.assertIn("/", info[0].getMessage())
+
+    def test_failure_status_levelled_by_status_regardless_of_path(self):
+        # Issue #185: severity follows the response status, not the path -- a
+        # 5xx is ERROR and a 4xx WARNING on every path, including every polled
+        # health/metrics alias, so a failed probe is never hidden at DEBUG.
+        polled = (*sorted(frontend.HEALTH_PROBE_PATHS), frontend.METRICS_PATH)
+        for path in (*polled, "/api/tags", "/"):
+            for status, level in (
+                ("500", logging.ERROR),
+                ("503", logging.ERROR),
+                ("400", logging.WARNING),
+                ("401", logging.WARNING),
+                ("404", logging.WARNING),
+            ):
+                with self.subTest(path=path, status=status):
+                    self.cap.records.clear()
+                    handler = self._make_handler(path)
+                    handler.log_message('"%s" %s %s', f"GET {path} HTTP/1.1", status, "3")
+                    self.assertEqual(len(self.cap.records), 1, "one bounded line per request")
+                    record = self.cap.records[0]
+                    self.assertEqual(record.levelno, level)
+                    message = record.getMessage()
+                    self.assertIn("127.0.0.1", message)
+                    self.assertIn(f"GET {path} HTTP/1.1", message)
+                    self.assertIn(status, message)
+                    self.assertRegex(message, r" \d+\.\d{2}s$")
+
+    def test_success_keeps_quiet_polling_policy(self):
+        # Issue #185 must not disturb the successful-request policy: polled
+        # health/metrics lines stay DEBUG (quiet healthy polling) and other
+        # successful requests stay INFO.
+        for path in (*sorted(frontend.HEALTH_PROBE_PATHS), frontend.METRICS_PATH):
+            with self.subTest(path=path):
+                self.cap.records.clear()
+                handler = self._make_handler(path)
+                handler.log_message('"%s" %s %s', f"GET {path} HTTP/1.1", "200", "2")
+                self.assertEqual(len(self.cap.records), 1)
+                self.assertEqual(self.cap.records[0].levelno, logging.DEBUG)
+        for path in ("/api/tags", "/"):
+            with self.subTest(path=path):
+                self.cap.records.clear()
+                handler = self._make_handler(path)
+                handler.log_message('"%s" %s %s', f"GET {path} HTTP/1.1", "200", "12")
+                self.assertEqual(len(self.cap.records), 1)
+                self.assertEqual(self.cap.records[0].levelno, logging.INFO)
+
+    def test_access_status_reads_the_stdlib_shape_or_none(self):
+        # The severity source (issue #185): only the stdlib access shape
+        # carries a numeric status; every other shape reads as None and the
+        # extraction never raises.
+        fmt = '"%s" %s %s'
+        self.assertEqual(frontend._access_status(fmt, ("GET / HTTP/1.1", "200", "-")), 200)
+        self.assertEqual(frontend._access_status(fmt, ("GET / HTTP/1.1", "404", "-")), 404)
+        self.assertIsNone(frontend._access_status("code %d, message %s", (500, "boom")))
+        self.assertIsNone(frontend._access_status(fmt, ("GET / HTTP/1.1", "oops", "-")))
+        self.assertIsNone(frontend._access_status(fmt, ("GET / HTTP/1.1", None, "-")))
+        self.assertIsNone(frontend._access_status(fmt, ("GET / HTTP/1.1",)))
+
+    def test_log_error_diagnostic_emits_error_not_polling_suppression(self):
+        # Issue #185: the inherited log_error callback is a diagnostic, not an
+        # access line -- on a polled path it must log at ERROR, where the old
+        # success-path suppression would have demoted it to DEBUG.
+        handler = self._make_handler("/health")
+        handler.log_error("code %d, message %s", 500, "Internal Server Error")
+        self.assertEqual(len(self.cap.records), 1)
+        record = self.cap.records[0]
+        self.assertEqual(record.levelno, logging.ERROR)
+        message = record.getMessage()
+        self.assertIn("127.0.0.1", message)
+        self.assertIn("code 500, message Internal Server Error", message)
+
+    def test_log_error_never_raises_on_unusual_formatting(self):
+        # Issue #185: formatting must never raise inside the logging path --
+        # a mis-shaped diagnostic still logs at ERROR, with its raw shape
+        # preserved.
+        handler = self._make_handler("/api/tags")
+        handler.log_error("%s %s", "only-one-arg")  # not enough arguments
+        handler.log_error("%d", "not-a-number")  # %d on a str
+        handler.log_error("%(missing)s", {})  # missing mapping key
+        self.assertEqual(len(self.cap.records), 3)
+        self.assertTrue(all(record.levelno == logging.ERROR for record in self.cap.records))
+
+    def test_real_server_500_logs_error_not_debug(self):
+        # Issue #185 end-to-end: the write surface answers 500 when the current
+        # config cannot be read; on the wire that failure must log at ERROR --
+        # never hidden at DEBUG behind the polled-path policy.
+        server = frontend.ThreadingHTTPServer(("127.0.0.1", 0), frontend.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            with NamedTemporaryFile(suffix=".json", delete=False) as cfg:
+                missing = cfg.name
+            os.unlink(missing)  # an absent config -> the read fails -> 500
+            with (
+                mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True),
+                mock.patch.object(viewdata.DATA, "config_path", missing),
+            ):
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/config",
+                    data=json.dumps({"vision_model": "x"}).encode("utf-8"),
+                    headers={
+                        "Authorization": "Bearer s3cr3t",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                try:
+                    urllib.request.urlopen(request, timeout=5)
+                    self.fail("an unreadable config must answer 500")
+                except urllib.error.HTTPError as err:
+                    self.assertEqual(err.code, 500)
+                    err.read()
+            self.assertEqual(len(self.cap.records), 1, "exactly one line for the failed request")
+            record = self.cap.records[0]
+            self.assertEqual(record.levelno, logging.ERROR)
+            message = record.getMessage()
+            self.assertIn("/api/config", message)
+            self.assertIn("500", message)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_real_server_401_logs_warning(self):
+        # Issue #185 end-to-end: a gated data route without a credential
+        # answers 401; the access line for that refusal must now log at
+        # WARNING -- the severity the status carries, not INFO.
+        server = frontend.ThreadingHTTPServer(("127.0.0.1", 0), frontend.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            with mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True):
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tags", timeout=5)
+                    self.fail("a gated data route should be 401 without a credential")
+                except urllib.error.HTTPError as err:
+                    self.assertEqual(err.code, 401)
+                    err.read()
+            self.assertEqual(len(self.cap.records), 1)
+            record = self.cap.records[0]
+            self.assertEqual(record.levelno, logging.WARNING)
+            self.assertIn("/api/tags", record.getMessage())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 class TestStartupBanner(unittest.TestCase):

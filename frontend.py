@@ -148,8 +148,9 @@ log = logging.getLogger("frontend")
 # config data is still "healthy", so the /health route is a *pure liveness* check:
 # it returns 200 even when the pipeline artifacts are absent and must never raise.
 # These are also exactly the paths an orchestrator polls in a tight loop, so their
-# request-log lines are routed to DEBUG (see Handler.log_message) to avoid flooding
-# the operational trail. The route and the quiet-logging set share this single
+# *successful* request-log lines are routed to DEBUG (see Handler.log_message) to
+# avoid flooding the operational trail; a failed probe still logs at WARNING/ERROR
+# by status (issue #185). The route and the quiet-logging set share this single
 # source of truth, so every polled path is one that answers 200 -- never a silent 404.
 HEALTH_PROBE_PATHS = frozenset(
     {
@@ -636,6 +637,32 @@ def _parse_host_authority(raw):
     return HOST_MALFORMED
 
 
+# The stdlib access-line shape (BaseHTTPRequestHandler.log_request): every
+# accepted request is logged as '"%s" %s %s' with (requestline, str(code),
+# str(size)). Issue #185 reads the numeric status back out of that shape so
+# the request log can be levelled by outcome; every other call shape -- a
+# log_error diagnostic, a custom log_message -- carries no status.
+_ACCESS_LINE_FMT = '"%s" %s %s'
+
+
+def _access_status(fmt, args):
+    """The numeric HTTP status of a stdlib access line, or None (issue #185).
+
+    The stdlib log_request() callback is the one caller that formats the
+    access line with _ACCESS_LINE_FMT and carries the status as its second
+    argument; that is the only shape a severity can be read from. Every
+    other call yields None, and the extraction never raises on unusual
+    formatting: a missing, non-numeric or mis-typed status simply reads as
+    "no status" and the caller falls back to the path policy.
+    """
+    if fmt != _ACCESS_LINE_FMT or len(args) != 3:
+        return None
+    try:
+        return int(args[1])
+    except (TypeError, ValueError):
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         # Stamp the request start so the single per-request log line can report
@@ -659,19 +686,41 @@ class Handler(BaseHTTPRequestHandler):
         # The stdlib http.server request log is muted here (issue #91); route every
         # request through the module logger instead so the service leaves a levelled,
         # time-stamped trail. One bounded line per request: client + request line
-        # (method + path) + status + size + elapsed. Health/liveness probes (the
-        # HEALTH_PROBE_PATHS set, issue #90) and the metrics scrape endpoint
-        # (METRICS_PATH, issue #92) are polled in a tight loop, so they go to DEBUG
-        # to avoid flooding the operational log -- every such path answers 200.
+        # (method + path) + status + size + elapsed. Severity follows the response
+        # status (issue #185): 5xx logs ERROR and 4xx WARNING whatever the path, so
+        # a failed probe is never hidden at DEBUG and server errors are separable
+        # from routine traffic. Successful requests keep the quiet policy: polled
+        # health/metrics paths (issues #90/#92) go to DEBUG to avoid flooding the
+        # operational log; other successful requests go to INFO.
         line = fmt % args
         path = urlparse(getattr(self, "path", "")).path
         start = getattr(self, "_req_start", None)
         elapsed = "" if start is None else f" {time.monotonic() - start:.2f}s"
         message = f"{self.address_string()} - {line}{elapsed}"
-        if path in HEALTH_PROBE_PATHS or path == METRICS_PATH:
+        status = _access_status(fmt, args)
+        if status is not None and 500 <= status < 600:
+            log.error(message)
+        elif status is not None and 400 <= status < 500:
+            log.warning(message)
+        elif path in HEALTH_PROBE_PATHS or path == METRICS_PATH:
             log.debug(message)
         else:
             log.info(message)
+
+    def log_error(self, fmt, *args):
+        # The stdlib funnels non-access diagnostics (request-line parse failures,
+        # send_error() annotations, socket timeouts) through log_error(), which
+        # by default forwards them to log_message() -- where a polled path would
+        # demote the diagnostic to DEBUG (issue #185). These describe a failure,
+        # so emit them at ERROR with the same bounded client context as the
+        # access lines. Formatting is best-effort: unusual arguments must never
+        # raise inside the logging path, so an unformattable diagnostic still
+        # logs, with its raw shape.
+        try:
+            line = fmt % args
+        except (TypeError, ValueError, KeyError):
+            line = f"{fmt} {args}"
+        log.error(f"{self.address_string()} - {line}")
 
     def _send_security_headers(self):
         """Baseline browser-protection headers on every response (issue #141).
@@ -925,10 +974,11 @@ class Handler(BaseHTTPRequestHandler):
         # Operational scrape endpoint (issue #92): a minimal, stdlib-only Prometheus
         # text-exposition. Like the health probes it stays unauthenticated -- a
         # scraper must reach it without a token (a 401 would read as "unscrapable")
-        # -- and, like them, it is routed to DEBUG (see log_message) so a tight scrape
-        # loop never floods the operational log. It never raises and degrades to an
-        # empty failed-task series when the tracker is absent, so a scrape never
-        # reads 500 (which an orchestrator would read as "down").
+        # -- and, like them, its successful scrapes are routed to DEBUG (see
+        # log_message) so a tight scrape loop never floods the operational log. It
+        # never raises and degrades to an empty failed-task series when the tracker
+        # is absent, so a scrape never reads 500 (which an orchestrator would read
+        # as "down").
         if path == METRICS_PATH:
             self._send_metrics()
             return
