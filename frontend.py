@@ -18,9 +18,16 @@ A shared secret gates the data and write routes:
     signed ``WEBUI_SESSION`` cookie (hmac-sha256 over the token, stdlib only).
   * When unset, the service is loopback-only by construction (main() refuses a
     non-loopback bind) and the write surface is disabled (POST /api/config -> 401),
-    so a bare start can neither be exposed nor reconfigured.
+    so a bare start can neither be exposed nor reconfigured. In addition every
+    request's Host authority is validated as an exact loopback literal before any
+    routing (issue #178, CWE-346): a hostname that merely *resolves* to loopback
+    -- the DNS-rebinding setup -- cannot address the server under the attacker's
+    origin and read screenshot-derived data as "same-origin". Missing, duplicate
+    or malformed Host authorities are refused with 400; syntactically valid
+    non-loopback hosts with 403, before any loader runs or cookie is issued.
 Health/liveness probes stay unauthenticated in every case (an orchestrator must
-be able to poll them; a 401 would read as "unhealthy").
+be able to poll them; a 401 would read as "unhealthy"); in tokenless mode they
+still carry the Host guard above, which a loopback probe passes.
 
 Telemetry and per-file progress now live in the shared tracker (_tracker.json);
 this server reconstructs telemetry rows from it via tracker.telemetry_from_tracker().
@@ -64,6 +71,7 @@ import logging
 import math
 import mimetypes
 import os
+import re
 import subprocess  # nosec B404
 import sys
 import threading
@@ -400,7 +408,6 @@ def _redact_config():
     return out
 
 
-
 # ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
@@ -509,6 +516,124 @@ def _validate_source_dir(paths):
         if top and os.path.join(os.sep, top) in _FORBIDDEN_SOURCE_ROOTS:
             return f"source_dir entry {p!r} is out of bounds (system-critical root)"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Tokenless Host trust boundary (issue #178, CWE-346).
+#
+# Without a WEBUI_TOKEN the loopback bind is the only network boundary, so the
+# request's Host authority is validated -- strictly, and with no DNS resolution
+# -- before a single route runs. An attacker-controlled hostname that merely
+# *resolves* to loopback (the DNS-rebinding setup) could otherwise address the
+# server under the attacker's origin and read screenshot-derived data as
+# "same-origin". The grammar accepts exactly three authority forms, each with
+# an optional decimal port (1-65535):
+#   * the name ``localhost`` (case-insensitive exact match -- no suffixes,
+#     wildcards or subdomains);
+#   * a dotted-quad IPv4 literal in 127.0.0.0/8, octets without leading zeros
+#     (leading-zero octets are an alternate/ambiguous encoding and refused);
+#   * a bracketed IPv6 literal that is the loopback address ``::1`` (no zone
+#     IDs; an unbracketed IPv6 literal is never a valid authority).
+# The grammar is the single source of validity: anything outside it is
+# malformed (400 -- empty, userinfo, commas, whitespace, URL paths, wildcards,
+# zone IDs, alternate numeric IP encodings, invalid ports, ...); anything
+# inside it that is not an exact loopback literal is foreign (403). Both are
+# refused before any loader runs or a cookie is issued.
+# ---------------------------------------------------------------------------
+
+HOST_ALLOWED = "allow"
+HOST_FOREIGN = "foreign"
+HOST_MALFORMED = "malformed"
+
+# One hostname label per RFC 1123: letters/digits/hyphen, never starting or
+# ending with a hyphen, at most 63 characters; a host name is at most 127
+# dot-separated labels, 253 characters total.
+_HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOSTNAME_RE = re.compile(_HOST_LABEL + r"(?:\." + _HOST_LABEL + r")*")
+_HOSTNAME_MAX_LEN = 253
+
+# One IPv4 dotted-quad octet: 0-255 with no leading zeros.
+_IPV4_OCTET_RE = re.compile(r"0|[1-9][0-9]{0,2}")
+
+# The one accepted bracketed IPv6 authority: the loopback address ::1 itself
+# (any textual form that normalises to it; IPv4-mapped forms are not it).
+_IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
+
+
+def _is_valid_port(port):
+    """True when ``port`` is a valid decimal port: 1-5 ASCII digits, 1-65535.
+
+    The explicit ASCII-digit check (rather than ``str.isdigit``) refuses
+    Unicode digits, and the length cap keeps ``int()`` off multi-thousand-digit
+    strings (Python 3.11+ limits those).
+    """
+    if not port or len(port) > 5:
+        return False
+    if not all("0" <= c <= "9" for c in port):
+        return False
+    return 1 <= int(port) <= 65535
+
+
+def _parse_host_authority(raw):
+    """Classify one Host header authority strictly, without DNS.
+
+    Returns :data:`HOST_ALLOWED` for an exact loopback authority (``localhost``,
+    an IPv4 literal in 127.0.0.0/8, or bracketed IPv6 ``::1``, each with an
+    optional valid port), :data:`HOST_FOREIGN` for a syntactically valid
+    non-loopback authority, or :data:`HOST_MALFORMED` for anything outside the
+    grammar (see the banner above for the full refusal list). Pure function:
+    no sockets, no DNS, no state.
+    """
+    if not isinstance(raw, str) or not raw:
+        return HOST_MALFORMED
+
+    if raw.startswith("["):
+        # Bracketed IPv6 literal: "[addr]" or "[addr]:port". Nothing may follow
+        # the closing bracket except a port; a zone ID (%...) is refused before
+        # parsing (ipaddress accepts scope IDs on 3.9+, which would otherwise
+        # let "[::1%eth0]" through as loopback).
+        close = raw.find("]")
+        if close < 0:
+            return HOST_MALFORMED
+        hostpart, rest = raw[1:close], raw[close + 1 :]
+        if rest and (not rest.startswith(":") or not _is_valid_port(rest[1:])):
+            return HOST_MALFORMED
+        if not hostpart or "%" in hostpart:
+            return HOST_MALFORMED
+        try:
+            addr = ipaddress.IPv6Address(hostpart)
+        except ValueError:
+            return HOST_MALFORMED
+        # Exact ::1 (any textual form that normalises to it) -- compared by
+        # value, not by is_loopback: 3.9 classifies the IPv4-mapped
+        # ::ffff:127.0.0.1 as non-loopback while 3.15 calls it loopback, and
+        # the guard must not depend on the interpreter version.
+        return HOST_ALLOWED if addr == _IPV6_LOOPBACK else HOST_FOREIGN
+
+    # Unbracketed: "host" or "host:port". A bare IPv6 literal is never a valid
+    # authority (its colons are ambiguous), so any colon must introduce the
+    # port; a second colon or an invalid port is malformed.
+    hostpart, sep, port = raw.partition(":")
+    if sep and not _is_valid_port(port):
+        return HOST_MALFORMED
+    if not hostpart:
+        return HOST_MALFORMED
+
+    octets = hostpart.split(".")
+    if len(octets) == 4 and all(_IPV4_OCTET_RE.fullmatch(o) for o in octets):
+        # Dotted-quad IPv4 literal: the shape is valid; check the values and
+        # the 127.0.0.0/8 loopback range. An out-of-range octet means the
+        # literal is not a valid IPv4 address at all -> malformed.
+        if any(int(o) > 255 for o in octets):
+            return HOST_MALFORMED
+        return HOST_ALLOWED if octets[0] == "127" else HOST_FOREIGN
+
+    if len(hostpart) <= _HOSTNAME_MAX_LEN and _HOSTNAME_RE.fullmatch(hostpart):
+        # A syntactically valid hostname: allowed only as the exact name
+        # "localhost" (case-insensitive); every other name is foreign.
+        return HOST_ALLOWED if hostpart.lower() == "localhost" else HOST_FOREIGN
+
+    return HOST_MALFORMED
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -667,7 +792,40 @@ class Handler(BaseHTTPRequestHandler):
             f"{SESSION_COOKIE_NAME}={_session_signature(token)}; HttpOnly; SameSite=Strict; Path=/"
         )
 
+    # --- tokenless Host trust boundary (issue #178) -----------------------
+    def _tokenless_host_ok(self):
+        """Enforce the tokenless Host guard; True when the request may proceed.
+
+        With a WEBUI_TOKEN configured the existing bearer/session policy is the
+        access-control boundary -- and legitimate LAN/proxy hostnames must keep
+        working -- so this is a no-op there. In tokenless mode the loopback bind
+        is the only network boundary, so the single Host authority is validated
+        -- strictly, without DNS -- *before* any routing: an exact-loopback
+        authority passes; missing/duplicate/malformed authorities are refused
+        with 400 and syntactically valid non-loopback ones with 403, before any
+        loader or writer runs and before a cookie is issued. HTTP/1.0 requests
+        without a Host are refused too (400): the guard is not optional.
+        """
+        if _active_token():
+            return True
+        values = self.headers.get_all("Host") or []
+        if len(values) != 1:
+            self._send_json({"error": "missing or duplicate Host header"}, 400)
+            return False
+        verdict = _parse_host_authority(values[0])
+        if verdict == HOST_FOREIGN:
+            self._send_json({"error": "forbidden host"}, 403)
+            return False
+        if verdict != HOST_ALLOWED:
+            self._send_json({"error": "malformed Host header"}, 400)
+            return False
+        return True
+
     def do_POST(self):
+        # Tokenless Host trust boundary (issue #178): before any routing, so a
+        # foreign authority never reaches the write surface (or its 404/401).
+        if not self._tokenless_host_ok():
+            return
         parsed = urlparse(self.path)
         if parsed.path != "/api/config":
             self._send_json({"error": "unknown route"}, 404)
@@ -745,6 +903,12 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"saved": True, "restart_required": True})
 
     def do_GET(self):
+        # Tokenless Host trust boundary (issue #178): before any routing --
+        # health probes included -- so a foreign authority never reaches a
+        # loader, a file read, or the cookie issuance below. A loopback probe
+        # passes the guard and keeps its unauthenticated 200.
+        if not self._tokenless_host_ok():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
@@ -804,9 +968,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config":
-            self._send_json(
-                {"environment": viewdata.DATA.env_name, "config": _redact_config()}
-            )
+            self._send_json({"environment": viewdata.DATA.env_name, "config": _redact_config()})
             return
 
         if path == "/api/tags":

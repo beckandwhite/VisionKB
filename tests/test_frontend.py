@@ -14,14 +14,23 @@ degrading to an empty failed-task series when the tracker is absent.
 And every response helper must carry the baseline browser-protection headers
 (issue #141): X-Content-Type-Options, Referrer-Policy, and X-Frame-Options.
 
+And the tokenless Host trust boundary (issue #178, CWE-346): with no
+WEBUI_TOKEN the loopback bind is the only network boundary, so a single,
+strictly-parsed Host authority must be an exact loopback literal before any
+routing -- a pure parser plus real ephemeral-server GET/POST regressions with
+synthetic loaders (raw HTTP header control for missing/duplicate Host, never a
+client that silently repairs them).
+
 No Ollama or network dependency: a real ThreadingHTTPServer is bound to an ephemeral
 port for the per-request tests, and the banner is exercised by running main() with
 the server and config resolution mocked.
 """
 
+import http.client
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import time
@@ -691,6 +700,349 @@ class TestBindPolicy(unittest.TestCase):
 
     def test_loopback_allowed_without_token(self):
         self.assertIsNone(self._run_main("127.0.0.1", with_token=False))
+
+
+class TestHostAuthorityParser(unittest.TestCase):
+    """The strict, DNS-free Host authority parser (issue #178, CWE-346).
+
+    Pure function, no sockets: exact ``localhost``, dotted-quad IPv4 in
+    127.0.0.0/8, or bracketed IPv6 ``::1`` -- each with an optional valid
+    decimal port (1-65535) -- is ALLOWED; a syntactically valid non-loopback
+    host is FOREIGN (403); anything outside the grammar is MALFORMED (400).
+    """
+
+    def test_exact_loopback_authorities_allowed(self):
+        for host in (
+            "localhost",
+            "localhost:8000",
+            "LOCALHOST",  # hostnames are case-insensitive
+            "LocalHost:123",
+            "127.0.0.1",
+            "127.0.0.1:8000",
+            "127.5.5.5",  # any 127.0.0.0/8 literal
+            "127.255.255.254",
+            "[::1]",
+            "[::1]:8000",
+            "[0:0:0:0:0:0:0:1]",  # the fully expanded ::1 form
+            "localhost:1",  # lowest valid port
+            "localhost:65535",  # highest valid port
+        ):
+            self.assertEqual(frontend._parse_host_authority(host), frontend.HOST_ALLOWED, host)
+
+    def test_valid_non_loopback_hosts_are_foreign(self):
+        for host in (
+            "attacker.example",
+            "attacker.example:8000",
+            "localhost.attacker.example",  # a suffix match is not the exact name
+            "sub.localhost",  # a subdomain of localhost is not the exact name
+            "192.168.1.5",
+            "8.8.8.8",
+            "[2001:db8::1]",
+            "[::ffff:127.0.0.1]",  # IPv4-mapped, not the ::1 loopback literal
+        ):
+            self.assertEqual(frontend._parse_host_authority(host), frontend.HOST_FOREIGN, host)
+
+    def test_malformed_authorities_are_refused(self):
+        # Outside the grammar entirely: empty, userinfo, commas, whitespace,
+        # URL paths, wildcards, unbracketed IPv6, trailing-colon ports, and
+        # non-string input.
+        for host in (
+            "",
+            None,
+            123,
+            b"localhost",
+            "user@localhost",
+            "localhost,evil.example",
+            "localhost, evil.example",
+            "local host",
+            " localhost",
+            "localhost ",
+            "localhost/",
+            "localhost?x=1",
+            "*.localhost",
+            "localhost.",
+            "::1",  # unbracketed IPv6 is never a valid authority
+            "[::1]x",
+            "[::1]:",
+            "[127.0.0.1]",  # brackets are IPv6-only
+            "999.1.1.1",  # an out-of-range octet is not a valid IPv4 literal
+        ):
+            self.assertEqual(frontend._parse_host_authority(host), frontend.HOST_MALFORMED, host)
+
+    def test_zone_ids_are_refused_before_parsing(self):
+        # ipaddress accepts scope IDs on Python 3.9+ ("[::1%lo0]" parses as
+        # loopback!), so the parser must reject "%" before it ever parses.
+        for host in ("[fe80::1%eth0]", "[fe80::1%25eth0]", "[::1%lo0]"):
+            self.assertEqual(frontend._parse_host_authority(host), frontend.HOST_MALFORMED, host)
+
+    def test_invalid_ports_are_refused(self):
+        for port in ("0", "65536", "99999", "123456", "-1", "+80", "8o", "8 0", "٨٠"):
+            host = f"localhost:{port}"
+            self.assertEqual(frontend._parse_host_authority(host), frontend.HOST_MALFORMED, host)
+
+    def test_alternate_numeric_ip_encodings_are_never_allowed(self):
+        # Alternate numeric IP notations (shortened, decimal, hex, leading-zero
+        # octets) are never an exact loopback literal. The grammar's single
+        # rule decides the code: a numeric-looking name that parses as a valid
+        # hostname is FOREIGN, one outside the grammar is MALFORMED -- both
+        # refuse the request before routing.
+        for host in ("127.1", "2130706433", "0x7f000001", "127.0.0.01", "0177.0.0.1"):
+            verdict = frontend._parse_host_authority(host)
+            self.assertNotEqual(verdict, frontend.HOST_ALLOWED, host)
+            self.assertIn(verdict, (frontend.HOST_FOREIGN, frontend.HOST_MALFORMED), host)
+
+
+class TestTokenlessHostGuard(unittest.TestCase):
+    """The tokenless Host trust boundary on a real ephemeral server (issue #178).
+
+    With no WEBUI_TOKEN a foreign Host must not fetch the shell/data/thumbnail/
+    metrics routes or reach POST routing (403, with no loader/writer call and
+    no cookie); missing, duplicate or malformed Host authorities are 400
+    (including HTTP/1.0 without Host); exact-loopback authorities keep the
+    tokenless local workflow (reads/health 200, config writes still 401). With
+    a token configured the guard is a no-op: legitimate non-loopback Hosts work
+    with a valid bearer, and protected routes still fail without one.
+
+    Duplicate/missing/malformed Hosts are sent with raw header control
+    (``putrequest(skip_host=True)`` / a bare socket) -- never a client that
+    silently repairs them.
+    """
+
+    def _start(self):
+        server = frontend.ThreadingHTTPServer(("127.0.0.1", 0), frontend.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_stop)
+        return server
+
+    def _raw(self, server, method, path, host_values, body=None):
+        """One request with verbatim Host control; returns (status, headers, body).
+
+        ``host_values`` is the exact list of Host header values to send (empty
+        list = no Host header at all). ``putrequest(skip_host=True)`` suppresses
+        http.client's own Host so duplicates/missing/malformed values reach the
+        server untouched.
+        """
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.putrequest(method, path, skip_host=True)
+        for value in host_values:
+            conn.putheader("Host", value)
+        if body is not None:
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        status = resp.status
+        data = resp.read()
+        headers = {name.lower(): value for name, value in resp.getheaders()}
+        conn.close()
+        return status, headers, data
+
+    def _raw_socket(self, server, payload):
+        """One request over a bare socket (for HTTP/1.0, which http.client
+        cannot express); returns the raw response bytes."""
+        sock = socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5)
+        try:
+            sock.sendall(payload)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            sock.close()
+        return b"".join(chunks)
+
+    def _write_target(self):
+        name = None
+        with NamedTemporaryFile(suffix=".json", delete=False) as cfg:
+            cfg.write(json.dumps({"vision_model": "old"}).encode("utf-8"))
+            name = cfg.name
+        self.addCleanup(os.unlink, name)
+        return name
+
+    # --- tokenless: foreign Host is refused before any loader/writer --------
+
+    def test_foreign_host_cannot_fetch_any_route(self):
+        server = self._start()
+        loader = mock.Mock(return_value={"synthetic": ["shot-1.png"]})
+        thumb = mock.Mock(return_value=None)
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(viewdata.DATA, "load_tags_index", loader),
+            mock.patch.object(viewdata.DATA, "_thumb_path_for", thumb),
+        ):
+            for path in ("/", "/api/tags", "/metrics", "/thumb/shot-1.jpg", "/health"):
+                status, headers, body = self._raw(server, "GET", path, ["attacker.example:8000"])
+                self.assertEqual(status, 403, path)
+                self.assertNotIn("synthetic", body.decode("utf-8"), path)
+                self.assertNotIn("set-cookie", headers, path)
+        loader.assert_not_called()
+        thumb.assert_not_called()
+
+    def test_foreign_host_cannot_reach_post_routing(self):
+        # The guard precedes routing: even an unknown POST path is 403 (not
+        # 404) under a foreign authority, and the writer is never reached.
+        server = self._start()
+        cfg = self._write_target()
+        writer = mock.Mock()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(viewdata.DATA, "config_path", cfg),
+            mock.patch.object(frontend.config_loader, "_write_config", writer),
+        ):
+            for path in ("/api/config", "/nope"):
+                status, _, _ = self._raw(
+                    server,
+                    "POST",
+                    path,
+                    ["attacker.example:8000"],
+                    body=json.dumps({"vision_model": "x"}).encode("utf-8"),
+                )
+                self.assertEqual(status, 403, path)
+        writer.assert_not_called()
+        with open(cfg, encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.read())["vision_model"], "old")
+
+    def test_missing_host_is_400(self):
+        server = self._start()
+        loader = mock.Mock(return_value={"synthetic": ["shot-1.png"]})
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(viewdata.DATA, "load_tags_index", loader),
+        ):
+            status, _, _ = self._raw(server, "GET", "/api/tags", [])
+        self.assertEqual(status, 400)
+        loader.assert_not_called()
+
+    def test_http10_without_host_is_400(self):
+        # HTTP/1.0 does not require a Host, but the tokenless guard does: a
+        # bare 1.0 request must be refused, not routed.
+        server = self._start()
+        response = self._raw_socket(server, b"GET /api/tags HTTP/1.0\r\n\r\n")
+        status_line = response.split(b"\r\n", 1)[0]
+        self.assertIn(b" 400 ", status_line)
+
+    def test_duplicate_host_is_400(self):
+        server = self._start()
+        loader = mock.Mock(return_value={"synthetic": ["shot-1.png"]})
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(viewdata.DATA, "load_tags_index", loader),
+        ):
+            status, _, _ = self._raw(server, "GET", "/api/tags", ["localhost", "attacker.example"])
+        self.assertEqual(status, 400)
+        loader.assert_not_called()
+
+    def test_malformed_host_is_400(self):
+        server = self._start()
+        loader = mock.Mock(return_value={"synthetic": ["shot-1.png"]})
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(viewdata.DATA, "load_tags_index", loader),
+        ):
+            for value in (
+                "user@localhost",
+                "localhost,evil.example",
+                "local host",
+                "localhost ",
+                "*.localhost",
+                "::1",
+                "localhost:0",
+            ):
+                status, _, _ = self._raw(server, "GET", "/api/tags", [value])
+                self.assertEqual(status, 400, value)
+        loader.assert_not_called()
+
+    # --- tokenless: the local workflow still works --------------------------
+
+    def test_loopback_host_reads_still_work(self):
+        server = self._start()
+        port = server.server_address[1]
+        loader = mock.Mock(return_value={"synthetic": ["shot-1.png"]})
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(viewdata.DATA, "load_tags_index", loader),
+        ):
+            for host in (f"127.0.0.1:{port}", "localhost", f"[::1]:{port}"):
+                status, _, body = self._raw(server, "GET", "/api/tags", [host])
+                self.assertEqual(status, 200, host)
+                self.assertIn(b"synthetic", body, host)
+            status, _, _ = self._raw(server, "GET", "/health", [f"127.0.0.1:{port}"])
+            self.assertEqual(status, 200)
+        self.assertGreaterEqual(loader.call_count, 3)
+
+    def test_loopback_post_write_still_401_without_token(self):
+        # The write surface stays disabled in tokenless mode for an allowed
+        # Host authority -- the guard adds a boundary, it does not open one.
+        server = self._start()
+        cfg = self._write_target()
+        writer = mock.Mock()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(viewdata.DATA, "config_path", cfg),
+            mock.patch.object(frontend.config_loader, "_write_config", writer),
+        ):
+            status, _, _ = self._raw(
+                server,
+                "POST",
+                "/api/config",
+                [f"127.0.0.1:{server.server_address[1]}"],
+                body=json.dumps({"vision_model": "x"}).encode("utf-8"),
+            )
+        self.assertEqual(status, 401)
+        writer.assert_not_called()
+
+    # --- token configured: the guard is a no-op, bearer policy stands -------
+
+    def test_token_mode_allows_foreign_host_with_valid_bearer(self):
+        # A token-configured deployment keeps its separate boundary: legitimate
+        # non-loopback Host names stay usable with a valid bearer.
+        server = self._start()
+        loader = mock.Mock(return_value={"synthetic": ["shot-1.png"]})
+        with (
+            mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True),
+            mock.patch.object(viewdata.DATA, "load_tags_index", loader),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            conn.putrequest("GET", "/api/tags", skip_host=True)
+            conn.putheader("Host", "webui.lan.example:8000")
+            conn.putheader("Authorization", "Bearer s3cr3t")
+            conn.endheaders()
+            resp = conn.getresponse()
+            status, data = resp.status, resp.read()
+            conn.close()
+        self.assertEqual(status, 200)
+        self.assertIn(b"synthetic", data)
+        loader.assert_called_once()
+
+    def test_token_mode_foreign_host_still_needs_credentials(self):
+        server = self._start()
+        with (
+            mock.patch.dict(os.environ, {"WEBUI_TOKEN": "s3cr3t"}, clear=True),
+            mock.patch.object(viewdata.DATA, "load_tags_index", mock.Mock()),
+        ):
+            # Missing credential -> 401 ...
+            status, _, _ = self._raw(server, "GET", "/api/tags", ["webui.lan.example:8000"])
+            self.assertEqual(status, 401)
+            # ... and an invalid one likewise.
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            conn.putrequest("GET", "/api/tags", skip_host=True)
+            conn.putheader("Host", "webui.lan.example:8000")
+            conn.putheader("Authorization", "Bearer wrong")
+            conn.endheaders()
+            resp = conn.getresponse()
+            status = resp.status
+            resp.read()
+            conn.close()
+        self.assertEqual(status, 401)
 
 
 if __name__ == "__main__":
