@@ -19,6 +19,10 @@ tag_review.entity.decisions.json
 # aliases.curated.json is intentionally TRACKED (curated AKA knowledge) unless
 # you prefer gitignored: comment the next line out to keep it out of git.
 
+# NER output (ner.py): derived from personal screenshots / PII — never commit.
+# Regenerable pipeline output; see SECURITY.md "Secrets & sensitive data".
+named_entities.jsonl
+
 # model-eval harness (Issue 005): dataset must never be committed (personal
 # screenshots / PII); report + results are regenerated each run.
 eval/dataset/
