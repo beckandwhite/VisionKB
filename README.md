@@ -495,6 +495,15 @@ python3 frontend.py -env PRD-iCloud-Screenshots --port 8000 --open
  (it runs by default); until then rows show a placeholder. See
  [WebUI-1.0-plan.md](Plans/WebUI-1.0-plan.md) for the design.
 
+  **Monitoring:** unauthenticated `GET /metrics` exposes the
+  `http_request_duration_seconds` histogram and the `tasks_in_error{work=...}`
+  gauge. The gauge is the current error backlog from the tracker, not a cumulative
+  count of failed attempts: retries can move it down to zero, and every work
+  represented in the current task map is emitted with a zero or positive value.
+  In monitoring queries, migrate from `tasks_failed_total` counter `rate()` or
+  `increase()` queries to current-state queries on `tasks_in_error`; no durable
+  attempt-failure history is available.
+
  ---
 
  ## Environment administration
