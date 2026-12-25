@@ -58,12 +58,33 @@ WORK1 = {
     "result_file": "work1_generic.jsonl",
 }
 
+# A second enabled per-source work (issue #176): one image with both works
+# yields two independent tasks, so the count/deadline budgets can be observed
+# applying per task rather than per source.
+WORK2 = {
+    "name": "work2",
+    "scope": "per_source",
+    "handler": "work2",
+    "output": "jsonl",
+    "result_file": "work2_generic.jsonl",
+}
+
 
 def _ok_handler(calls):
     """A fake per-source handler that records the source and returns a result."""
 
     def fake(source, config):
         calls.append(source["source_key"])
+        return {"source_key": source["source_key"], "output": {"answer": "ok"}}
+
+    return fake
+
+
+def _recording_handler(calls, work_name):
+    """A fake per-source handler that records (source basename, work name)."""
+
+    def fake(source, config):
+        calls.append((os.path.basename(source["source_key"]), work_name))
         return {"source_key": source["source_key"], "output": {"answer": "ok"}}
 
     return fake
@@ -441,6 +462,39 @@ class TestSaveProgress(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# _ordered_pending_tasks (issue #176)
+# ---------------------------------------------------------------------------
+
+
+class TestOrderedPendingTasks(unittest.TestCase):
+    """The flat execution order ``run`` feeds its single task loop."""
+
+    def test_groups_by_source_and_orders_sources_by_images(self):
+        a1 = {"source_key": "a.jpg", "work_name": "work1"}
+        a2 = {"source_key": "a.jpg", "work_name": "work2"}
+        b1 = {"source_key": "b.jpg", "work_name": "work1"}
+        wanted = [a1, b1, a2]  # tracker insertion order, not source order
+        ordered = backend._ordered_pending_tasks(wanted, ["b.jpg", "a.jpg"])
+        # Newest image (b) first; within a source the wanted order is kept.
+        self.assertEqual(ordered, [b1, a1, a2])
+
+    def test_repeated_image_paths_emit_each_source_once(self):
+        first = {"source_key": "a.jpg", "work_name": "work1"}
+        second = {"source_key": "b.jpg", "work_name": "work1"}
+        ordered = backend._ordered_pending_tasks([first, second], ["a.jpg", "b.jpg", "a.jpg"])
+        self.assertEqual(ordered, [first, second])
+
+    def test_tasks_of_undiscovered_sources_are_skipped(self):
+        kept = {"source_key": "a.jpg", "work_name": "work1"}
+        gone = {"source_key": "gone.jpg", "work_name": "work1"}
+        ordered = backend._ordered_pending_tasks([gone, kept], ["a.jpg"])
+        self.assertEqual(ordered, [kept])
+
+    def test_empty_wanted_yields_nothing(self):
+        self.assertEqual(backend._ordered_pending_tasks([], ["a.jpg"]), [])
+
+
+# ---------------------------------------------------------------------------
 # run (orchestration)
 # ---------------------------------------------------------------------------
 
@@ -594,6 +648,189 @@ class TestRun(_RunCase):
         with contextlib.redirect_stderr(io.StringIO()):
             rc = backend.run(args)
         self.assertEqual(rc, 0, "a held lock must make run() exit cleanly with 0")
+
+    def test_count_limit_applies_per_task_not_per_source(self):
+        # Issue #176: one image with two enabled works yields two independent
+        # tasks; --count 1 must execute exactly one task, not both, and the next
+        # run must resume the unstarted one.
+        calls = []
+        env_dir, source_dir = self._workspace([WORK1, WORK2], source_count=1)
+        handlers = {
+            "work1": _recording_handler(calls, "work1"),
+            "work2": _recording_handler(calls, "work2"),
+        }
+        with (
+            mock.patch.object(backend, "HANDLERS", handlers),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = backend.run(self._args(source_dir, count=1))
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [("img00.jpg", "work1")], "exactly one task ran")
+        data = self._read_tracker(env_dir)
+        by_work = {t["work_name"]: t["status"] for t in data["tasks"].values()}
+        self.assertEqual(by_work, {"work1": "finished", "work2": "pending"})
+        self.assertEqual(data["runs"]["processed_this_run"], 1)
+        self.assertEqual(data["runs"]["status"], "completed")
+        # The unstarted task stays pending; the next run can process it.
+        resumed = []
+        with (
+            mock.patch.object(
+                backend,
+                "HANDLERS",
+                {
+                    "work1": _recording_handler(resumed, "work1"),
+                    "work2": _recording_handler(resumed, "work2"),
+                },
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = backend.run(self._args(source_dir, count=None))
+        self.assertEqual(rc, 0)
+        self.assertEqual(resumed, [("img00.jpg", "work2")])
+        data = self._read_tracker(env_dir)
+        by_work = {t["work_name"]: t["status"] for t in data["tasks"].values()}
+        self.assertEqual(by_work, {"work1": "finished", "work2": "finished"})
+        self.assertEqual(data["runs"]["processed_this_run"], 1)
+
+    def test_count_limit_orders_tasks_newest_image_first(self):
+        # Issue #176: with multiple images and two works, exactly ``count``
+        # tasks execute in newest-image-first order; the next run resumes the
+        # unstarted task.
+        calls = []
+        env_dir, source_dir = self._workspace([WORK1, WORK2], source_count=2)
+        handlers = {
+            "work1": _recording_handler(calls, "work1"),
+            "work2": _recording_handler(calls, "work2"),
+        }
+        with (
+            mock.patch.object(backend, "HANDLERS", handlers),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = backend.run(self._args(source_dir, count=3))
+        self.assertEqual(rc, 0)
+        # img01 (mtime 1001) is newer than img00 (mtime 1000): both of img01's
+        # tasks run first, then the first of img00's -- three in total.
+        self.assertEqual(
+            calls,
+            [("img01.jpg", "work1"), ("img01.jpg", "work2"), ("img00.jpg", "work1")],
+        )
+        data = self._read_tracker(env_dir)
+        finished = sum(1 for t in data["tasks"].values() if t["status"] == "finished")
+        pending = sum(1 for t in data["tasks"].values() if t["status"] == "pending")
+        self.assertEqual((finished, pending), (3, 1))
+        self.assertEqual(data["runs"]["processed_this_run"], 3)
+        resumed = []
+        with (
+            mock.patch.object(
+                backend,
+                "HANDLERS",
+                {
+                    "work1": _recording_handler(resumed, "work1"),
+                    "work2": _recording_handler(resumed, "work2"),
+                },
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = backend.run(self._args(source_dir, count=None))
+        self.assertEqual(rc, 0)
+        self.assertEqual(resumed, [("img00.jpg", "work2")])
+        data = self._read_tracker(env_dir)
+        finished = sum(1 for t in data["tasks"].values() if t["status"] == "finished")
+        self.assertEqual(finished, 4)
+        self.assertEqual(data["runs"]["processed_this_run"], 1)
+
+    def test_deadline_crossed_during_a_task_blocks_the_next_task(self):
+        # Issue #176: the deadline is re-checked immediately before every task,
+        # so a deterministic clock that crosses it inside the first worker keeps
+        # the second worker of the same image from ever starting -- without
+        # interrupting the running handler -- and the run ends deadline-reached.
+        calls = []
+        env_dir, source_dir = self._workspace([WORK1, WORK2], source_count=1)
+        deadline = datetime(2026, 1, 1, 12, 0, 0)
+
+        class _Clock:
+            """Mutable stand-in for ``backend.datetime.now``."""
+
+            def __init__(self, value):
+                self.value = value
+
+            def now(self):
+                return self.value
+
+        clock = _Clock(deadline - timedelta(minutes=5))
+
+        def crossing_handler(source, config):
+            calls.append((os.path.basename(source["source_key"]), "work1"))
+            clock.value = deadline + timedelta(minutes=1)  # deadline crossed mid-task
+            return {"source_key": source["source_key"], "output": {"answer": "ok"}}
+
+        fake_datetime = mock.Mock()
+        fake_datetime.now.side_effect = clock.now
+        with (
+            mock.patch.object(backend, "resolve_deadline", return_value=deadline),
+            mock.patch.object(backend, "datetime", fake_datetime),
+            mock.patch.object(
+                backend,
+                "HANDLERS",
+                {"work1": crossing_handler, "work2": _recording_handler(calls, "work2")},
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = backend.run(self._args(source_dir))
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [("img00.jpg", "work1")], "the second worker must never start")
+        data = self._read_tracker(env_dir)
+        self.assertEqual(data["runs"]["status"], "deadline-reached")
+        self.assertEqual(data["runs"]["processed_this_run"], 1)
+        by_work = {t["work_name"]: t["status"] for t in data["tasks"].values()}
+        self.assertEqual(by_work, {"work1": "finished", "work2": "pending"})
+        # The unstarted task stays pending; a later run (no deadline) resumes it.
+        resumed = []
+        with (
+            mock.patch.object(
+                backend,
+                "HANDLERS",
+                {
+                    "work1": _recording_handler(resumed, "work1"),
+                    "work2": _recording_handler(resumed, "work2"),
+                },
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = backend.run(self._args(source_dir))
+        self.assertEqual(rc, 0)
+        self.assertEqual(resumed, [("img00.jpg", "work2")])
+
+    def test_failed_attempt_counts_toward_the_count_limit(self):
+        # Issue #176: failures are attempts too -- with count=1 a failing first
+        # task consumes the only slot, so the second task never starts and the
+        # error is persisted on the task.
+        calls = []
+        env_dir, source_dir = self._workspace([WORK1, WORK2], source_count=1)
+
+        def failing_handler(source, config):
+            calls.append((os.path.basename(source["source_key"]), "work1"))
+            raise OSError("vision boom")
+
+        handlers = {
+            "work1": failing_handler,
+            "work2": _recording_handler(calls, "work2"),
+        }
+        with (
+            mock.patch.object(backend, "HANDLERS", handlers),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = backend.run(self._args(source_dir, count=1))
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [("img00.jpg", "work1")])
+        data = self._read_tracker(env_dir)
+        self.assertEqual(data["runs"]["processed_this_run"], 1)
+        self.assertEqual(data["runs"]["errors_this_run"], 1)
+        by_work = {t["work_name"]: t for t in data["tasks"].values()}
+        self.assertEqual(by_work["work1"]["status"], "error")
+        self.assertEqual(by_work["work1"]["retry_count"], 1)
+        self.assertIn("vision boom", by_work["work1"]["last_error"])
+        self.assertEqual(by_work["work2"]["status"], "pending")
 
 
 # ---------------------------------------------------------------------------

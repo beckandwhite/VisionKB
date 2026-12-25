@@ -18,9 +18,16 @@ A shared secret gates the data and write routes:
     signed ``WEBUI_SESSION`` cookie (hmac-sha256 over the token, stdlib only).
   * When unset, the service is loopback-only by construction (main() refuses a
     non-loopback bind) and the write surface is disabled (POST /api/config -> 401),
-    so a bare start can neither be exposed nor reconfigured.
+    so a bare start can neither be exposed nor reconfigured. In addition every
+    request's Host authority is validated as an exact loopback literal before any
+    routing (issue #178, CWE-346): a hostname that merely *resolves* to loopback
+    -- the DNS-rebinding setup -- cannot address the server under the attacker's
+    origin and read screenshot-derived data as "same-origin". Missing, duplicate
+    or malformed Host authorities are refused with 400; syntactically valid
+    non-loopback hosts with 403, before any loader runs or cookie is issued.
 Health/liveness probes stay unauthenticated in every case (an orchestrator must
-be able to poll them; a 401 would read as "unhealthy").
+be able to poll them; a 401 would read as "unhealthy"); in tokenless mode they
+still carry the Host guard above, which a loopback probe passes.
 
 Telemetry and per-file progress now live in the shared tracker (_tracker.json);
 this server reconstructs telemetry rows from it via tracker.telemetry_from_tracker().
@@ -44,8 +51,8 @@ Endpoints:
                                      {filename, work_name, last_error, last_error_at}
     GET /metrics                   -> Prometheus text-exposition (issue #92): a
                                       per-route http_request_duration_seconds
-                                      histogram + a per-work tasks_failed_total
-                                      counter. Unauthenticated; never raises.
+                                      histogram + a per-work tasks_in_error
+                                      gauge. Unauthenticated; never raises.
     GET /thumb/<file>             -> 320px thumbnail; ?original=1 -> full-res original
 
 Usage:
@@ -64,6 +71,7 @@ import logging
 import math
 import mimetypes
 import os
+import re
 import subprocess  # nosec B404
 import sys
 import threading
@@ -140,8 +148,9 @@ log = logging.getLogger("frontend")
 # config data is still "healthy", so the /health route is a *pure liveness* check:
 # it returns 200 even when the pipeline artifacts are absent and must never raise.
 # These are also exactly the paths an orchestrator polls in a tight loop, so their
-# request-log lines are routed to DEBUG (see Handler.log_message) to avoid flooding
-# the operational trail. The route and the quiet-logging set share this single
+# *successful* request-log lines are routed to DEBUG (see Handler.log_message) to
+# avoid flooding the operational trail; a failed probe still logs at WARNING/ERROR
+# by status (issue #185). The route and the quiet-logging set share this single
 # source of truth, so every polled path is one that answers 200 -- never a silent 404.
 HEALTH_PROBE_PATHS = frozenset(
     {
@@ -169,9 +178,9 @@ HEALTH_PROBE_PATHS = frozenset(
 #   * http_request_duration_seconds -- a per-route histogram accumulated in process.
 #     This is the one signal the tracker does NOT carry: per-request latency, as
 #     distinct from per-task latency.
-#   * tasks_failed_total -- a counter derived from the tracker's "error"-status
-#     tasks (the durable failed-task tally load_logs() surfaces).
-# The surface must *never* raise and must degrade to an empty failed-task series
+#   * tasks_in_error -- a gauge derived from the tracker's current "error"-status
+#     tasks (the error backlog load_logs() surfaces).
+# The surface must *never* raise and must degrade to an empty error-backlog series
 # when the tracker is absent, so a scrape never reads 500 (an orchestrator would
 # read a 500 as "down"). It is unauthenticated, like the health probes, so a
 # scraper can reach it without a token.
@@ -185,24 +194,35 @@ METRICS_HISTOGRAM_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
 # The ThreadingHTTPServer serves each request on its own thread, so the in-process
 # histogram is guarded by a lock.
 _metrics_lock = threading.Lock()
-# route -> {"sum": float, "count": int, "buckets": [cumulative count per boundary]}
+# bounded route label -> {"sum": float, "count": int, "buckets": [cumulative count
+# per boundary]}. The label vocabulary is finite (issue #179): see ROUTE_LABELS,
+# assembled near STATIC_ASSETS below because it must track the router's real paths.
 _request_histogram = {}
 
 
 def _route_label(raw_path):
     """A bounded, stable route label for the request-duration histogram.
 
-    Fixed API/shell routes are labelled as-is, but the /thumb/ route carries a
-    per-file tail that would blow up label cardinality, so it collapses to its
-    /thumb/ prefix. A blank or malformed target collapses to "-" so a bad request
-    still lands in a bounded label rather than escaping the series.
+    The service has a finite router, so the label vocabulary is finite (issue
+    #179, CWE-400): the known API/shell/static/health/metrics paths are labelled
+    as-is, the /thumb/ route carries a per-file tail that would blow up label
+    cardinality so it collapses to its /thumb/ prefix, every other path
+    collapses to "/unknown", and a blank or malformed target collapses to "-" so
+    a bad request still lands in a bounded label rather than escaping the series.
+    Arbitrary attacker-supplied text never becomes a histogram key.
     """
     if not raw_path:
         return "-"
     path = str(raw_path).split("?", 1)[0]
+    if not path.startswith("/"):
+        # Not an origin-form request target (absolute-form URI, a bare "*", ...):
+        # malformed for this server, so it collapses to the bounded "-" label.
+        return "-"
     if path.startswith("/thumb/"):
         return "/thumb/"
-    return path or "-"
+    if path in ROUTE_LABELS:
+        return path
+    return "/unknown"
 
 
 def _metric_label(value):
@@ -214,10 +234,13 @@ def record_request_duration(route, seconds):
     """Accumulate one request-duration observation into the per-route histogram.
 
     Thread-safe. A non-finite or negative duration is ignored so a clock skew or a
-    bad read can never poison the series.
+    bad read can never poison the series. The route is canonicalised through
+    :func:`_route_label` before it is stored (issue #179), so direct callers
+    cannot bypass the bounded label vocabulary with an arbitrary path.
     """
     if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
         return
+    route = _route_label(route)
     with _metrics_lock:
         entry = _request_histogram.get(route)
         if entry is None:
@@ -225,28 +248,30 @@ def record_request_duration(route, seconds):
             _request_histogram[route] = entry
         entry["sum"] += float(seconds)
         entry["count"] += 1
+        # Buckets are cumulative: boundary i counts every observation <= boundary
+        # i. The boundaries ascend, so a single observation qualifies every larger
+        # boundary; never stop at an early boundary the observation exceeds, or a
+        # slow request would land in no finite bucket at all (issue #181).
         for i, boundary in enumerate(METRICS_HISTOGRAM_BUCKETS):
             if seconds <= boundary:
                 entry["buckets"][i] += 1
-            else:
-                break
 
 
-def count_failed_tasks(tasks):
-    """Tally failed tasks by work_name from the tracker's task map.
+def count_tasks_in_error(tasks):
+    """Count current error tasks by work name from the tracker's task map.
 
-    A task counts as failed when its status is ``"error"`` -- the state
-    :func:`tracker.fail_task` sets -- which is exactly the view ``load_logs``
-    surfaces. An absent or empty tracker yields an empty mapping (the empty-series
-    degradation the issue requires), never an error; non-dict task values are
-    skipped defensively.
+    Every work represented by a dictionary task gets a sample, including zero
+    when none of its tasks currently have ``status == "error"``. An absent or
+    empty tracker yields an empty mapping; non-dict task values are ignored.
     """
     counts = {}
     for task in tasks.values():
-        if not isinstance(task, dict) or task.get("status") != "error":
+        if not isinstance(task, dict):
             continue
-        work = task.get("work_name") or "unknown"
-        counts[work] = counts.get(work, 0) + 1
+        work = str(task.get("work_name") or "unknown")
+        counts.setdefault(work, 0)
+        if task.get("status") == "error":
+            counts[work] += 1
     return counts
 
 
@@ -259,12 +284,12 @@ def render_metrics(tasks=None):
     """Render the metrics surface as Prometheus text-exposition bytes.
 
     Emits the two series the issue requires -- a per-route
-    ``http_request_duration_seconds`` histogram and a per-work ``tasks_failed_total``
-    counter -- in the Prometheus text format, so any scraper can collect them.
+    ``http_request_duration_seconds`` histogram and a per-work ``tasks_in_error``
+    gauge -- in the Prometheus text format, so any scraper can collect them.
 
     ``tasks`` is the tracker's task map (a test may pass a fixed one); when omitted
     the live tracker is read via :func:`load_tracker`. The surface must *never*
-    raise: a failure reading the tracker degrades the failed-task series to empty
+    raise: a failure reading the tracker degrades the error-backlog series to empty
     (the "empty series on tracker absence" the issue requires), while the in-process
     request-duration histogram is emitted regardless.
     """
@@ -290,19 +315,19 @@ def render_metrics(tasks=None):
         lines.append(f'http_request_duration_seconds_sum{{route="{label}"}} {entry["sum"]:g}')
         lines.append(f'http_request_duration_seconds_count{{route="{label}"}} {total}')
 
-    lines.append("# HELP tasks_failed_total Tasks currently in the 'error' state, by work.")
-    lines.append("# TYPE tasks_failed_total counter")
-    failed = {}
+    lines.append("# HELP tasks_in_error Tasks currently in the 'error' state, by work.")
+    lines.append("# TYPE tasks_in_error gauge")
+    in_error = {}
     try:
         if tasks is None:
             _, tasks, _ = viewdata.DATA.load_tracker()
-        failed = count_failed_tasks(tasks or {})
+        in_error = count_tasks_in_error(tasks or {})
     except Exception:  # the metrics surface must never raise; see the docstring
-        # A tracker-read failure (e.g. an uninitialised path) degrades the failed-task
+        # A tracker-read failure (e.g. an uninitialised path) degrades the error-backlog
         # series to empty rather than 500ing the scrape.
-        log.debug("metrics: failed-task series degraded to empty", exc_info=True)
-    for work in sorted(failed):
-        lines.append(f'tasks_failed_total{{work="{work}"}} {failed[work]}')
+        log.debug("metrics: error-backlog series degraded to empty", exc_info=True)
+    for work in sorted(in_error):
+        lines.append(f'tasks_in_error{{work="{_metric_label(work)}"}} {in_error[work]}')
 
     return ("\n".join(lines) + "\n").encode("utf-8")
 
@@ -400,7 +425,6 @@ def _redact_config():
     return out
 
 
-
 # ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
@@ -417,6 +441,41 @@ STATIC_ASSETS = {
     "/setup.js": _JS,
     "/feedback.js": _JS,
 }
+
+# ---------------------------------------------------------------------------
+# Bounded histogram route vocabulary (issue #179, CWE-400).
+#
+# The router serves a finite set of paths, so the request-duration histogram's
+# label vocabulary is finite too: the known API/shell/static/health/metrics
+# paths keep their literal labels, /thumb/* collapses to /thumb/ (its per-file
+# tail would be unbounded), every other path collapses to /unknown, and an
+# absent or malformed request target collapses to "-". The sets are derived
+# from the same constants the router dispatches on, so the vocabulary tracks
+# the router. Canonicalisation is applied inside record_request_duration
+# itself, so arbitrary attacker-supplied text can never allocate a permanent
+# histogram key or inflate a /metrics scrape -- not even via a direct call.
+# ---------------------------------------------------------------------------
+_API_ROUTE_PATHS = frozenset(
+    {
+        "/api/config",
+        "/api/logs",
+        "/api/overview",
+        "/api/record",
+        "/api/tags",
+        "/api/telemetry",
+        "/api/timeline",
+        "/api/works",
+    }
+)
+
+# Every key the request-duration histogram can ever hold.
+ROUTE_LABELS = (
+    HEALTH_PROBE_PATHS
+    | frozenset({METRICS_PATH, "/", "/index.html"})
+    | frozenset(STATIC_ASSETS)
+    | _API_ROUTE_PATHS
+    | frozenset({"/thumb/", "/unknown", "-"})
+)
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +570,150 @@ def _validate_source_dir(paths):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Tokenless Host trust boundary (issue #178, CWE-346).
+#
+# Without a WEBUI_TOKEN the loopback bind is the only network boundary, so the
+# request's Host authority is validated -- strictly, and with no DNS resolution
+# -- before a single route runs. An attacker-controlled hostname that merely
+# *resolves* to loopback (the DNS-rebinding setup) could otherwise address the
+# server under the attacker's origin and read screenshot-derived data as
+# "same-origin". The grammar accepts exactly three authority forms, each with
+# an optional decimal port (1-65535):
+#   * the name ``localhost`` (case-insensitive exact match -- no suffixes,
+#     wildcards or subdomains);
+#   * a dotted-quad IPv4 literal in 127.0.0.0/8, octets without leading zeros
+#     (leading-zero octets are an alternate/ambiguous encoding and refused);
+#   * a bracketed IPv6 literal that is the loopback address ``::1`` (no zone
+#     IDs; an unbracketed IPv6 literal is never a valid authority).
+# The grammar is the single source of validity: anything outside it is
+# malformed (400 -- empty, userinfo, commas, whitespace, URL paths, wildcards,
+# zone IDs, alternate numeric IP encodings, invalid ports, ...); anything
+# inside it that is not an exact loopback literal is foreign (403). Both are
+# refused before any loader runs or a cookie is issued.
+# ---------------------------------------------------------------------------
+
+HOST_ALLOWED = "allow"
+HOST_FOREIGN = "foreign"
+HOST_MALFORMED = "malformed"
+
+# One hostname label per RFC 1123: letters/digits/hyphen, never starting or
+# ending with a hyphen, at most 63 characters; a host name is at most 127
+# dot-separated labels, 253 characters total.
+_HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOSTNAME_RE = re.compile(_HOST_LABEL + r"(?:\." + _HOST_LABEL + r")*")
+_HOSTNAME_MAX_LEN = 253
+
+# One IPv4 dotted-quad octet: 0-255 with no leading zeros.
+_IPV4_OCTET_RE = re.compile(r"0|[1-9][0-9]{0,2}")
+
+# The one accepted bracketed IPv6 authority: the loopback address ::1 itself
+# (any textual form that normalises to it; IPv4-mapped forms are not it).
+_IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
+
+
+def _is_valid_port(port):
+    """True when ``port`` is a valid decimal port: 1-5 ASCII digits, 1-65535.
+
+    The explicit ASCII-digit check (rather than ``str.isdigit``) refuses
+    Unicode digits, and the length cap keeps ``int()`` off multi-thousand-digit
+    strings (Python 3.11+ limits those).
+    """
+    if not port or len(port) > 5:
+        return False
+    if not all("0" <= c <= "9" for c in port):
+        return False
+    return 1 <= int(port) <= 65535
+
+
+def _parse_host_authority(raw):
+    """Classify one Host header authority strictly, without DNS.
+
+    Returns :data:`HOST_ALLOWED` for an exact loopback authority (``localhost``,
+    an IPv4 literal in 127.0.0.0/8, or bracketed IPv6 ``::1``, each with an
+    optional valid port), :data:`HOST_FOREIGN` for a syntactically valid
+    non-loopback authority, or :data:`HOST_MALFORMED` for anything outside the
+    grammar (see the banner above for the full refusal list). Pure function:
+    no sockets, no DNS, no state.
+    """
+    if not isinstance(raw, str) or not raw:
+        return HOST_MALFORMED
+
+    if raw.startswith("["):
+        # Bracketed IPv6 literal: "[addr]" or "[addr]:port". Nothing may follow
+        # the closing bracket except a port; a zone ID (%...) is refused before
+        # parsing (ipaddress accepts scope IDs on 3.9+, which would otherwise
+        # let "[::1%eth0]" through as loopback).
+        close = raw.find("]")
+        if close < 0:
+            return HOST_MALFORMED
+        hostpart, rest = raw[1:close], raw[close + 1 :]
+        if rest and (not rest.startswith(":") or not _is_valid_port(rest[1:])):
+            return HOST_MALFORMED
+        if not hostpart or "%" in hostpart:
+            return HOST_MALFORMED
+        try:
+            addr = ipaddress.IPv6Address(hostpart)
+        except ValueError:
+            return HOST_MALFORMED
+        # Exact ::1 (any textual form that normalises to it) -- compared by
+        # value, not by is_loopback: 3.9 classifies the IPv4-mapped
+        # ::ffff:127.0.0.1 as non-loopback while 3.15 calls it loopback, and
+        # the guard must not depend on the interpreter version.
+        return HOST_ALLOWED if addr == _IPV6_LOOPBACK else HOST_FOREIGN
+
+    # Unbracketed: "host" or "host:port". A bare IPv6 literal is never a valid
+    # authority (its colons are ambiguous), so any colon must introduce the
+    # port; a second colon or an invalid port is malformed.
+    hostpart, sep, port = raw.partition(":")
+    if sep and not _is_valid_port(port):
+        return HOST_MALFORMED
+    if not hostpart:
+        return HOST_MALFORMED
+
+    octets = hostpart.split(".")
+    if len(octets) == 4 and all(_IPV4_OCTET_RE.fullmatch(o) for o in octets):
+        # Dotted-quad IPv4 literal: the shape is valid; check the values and
+        # the 127.0.0.0/8 loopback range. An out-of-range octet means the
+        # literal is not a valid IPv4 address at all -> malformed.
+        if any(int(o) > 255 for o in octets):
+            return HOST_MALFORMED
+        return HOST_ALLOWED if octets[0] == "127" else HOST_FOREIGN
+
+    if len(hostpart) <= _HOSTNAME_MAX_LEN and _HOSTNAME_RE.fullmatch(hostpart):
+        # A syntactically valid hostname: allowed only as the exact name
+        # "localhost" (case-insensitive); every other name is foreign.
+        return HOST_ALLOWED if hostpart.lower() == "localhost" else HOST_FOREIGN
+
+    return HOST_MALFORMED
+
+
+# The stdlib access-line shape (BaseHTTPRequestHandler.log_request): every
+# accepted request is logged as '"%s" %s %s' with (requestline, str(code),
+# str(size)). Issue #185 reads the numeric status back out of that shape so
+# the request log can be levelled by outcome; every other call shape -- a
+# log_error diagnostic, a custom log_message -- carries no status.
+_ACCESS_LINE_FMT = '"%s" %s %s'
+
+
+def _access_status(fmt, args):
+    """The numeric HTTP status of a stdlib access line, or None (issue #185).
+
+    The stdlib log_request() callback is the one caller that formats the
+    access line with _ACCESS_LINE_FMT and carries the status as its second
+    argument; that is the only shape a severity can be read from. Every
+    other call yields None, and the extraction never raises on unusual
+    formatting: a missing, non-numeric or mis-typed status simply reads as
+    "no status" and the caller falls back to the path policy.
+    """
+    if fmt != _ACCESS_LINE_FMT or len(args) != 3:
+        return None
+    try:
+        return int(args[1])
+    except (TypeError, ValueError):
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         # Stamp the request start so the single per-request log line can report
@@ -534,19 +737,41 @@ class Handler(BaseHTTPRequestHandler):
         # The stdlib http.server request log is muted here (issue #91); route every
         # request through the module logger instead so the service leaves a levelled,
         # time-stamped trail. One bounded line per request: client + request line
-        # (method + path) + status + size + elapsed. Health/liveness probes (the
-        # HEALTH_PROBE_PATHS set, issue #90) and the metrics scrape endpoint
-        # (METRICS_PATH, issue #92) are polled in a tight loop, so they go to DEBUG
-        # to avoid flooding the operational log -- every such path answers 200.
+        # (method + path) + status + size + elapsed. Severity follows the response
+        # status (issue #185): 5xx logs ERROR and 4xx WARNING whatever the path, so
+        # a failed probe is never hidden at DEBUG and server errors are separable
+        # from routine traffic. Successful requests keep the quiet policy: polled
+        # health/metrics paths (issues #90/#92) go to DEBUG to avoid flooding the
+        # operational log; other successful requests go to INFO.
         line = fmt % args
         path = urlparse(getattr(self, "path", "")).path
         start = getattr(self, "_req_start", None)
         elapsed = "" if start is None else f" {time.monotonic() - start:.2f}s"
         message = f"{self.address_string()} - {line}{elapsed}"
-        if path in HEALTH_PROBE_PATHS or path == METRICS_PATH:
+        status = _access_status(fmt, args)
+        if status is not None and 500 <= status < 600:
+            log.error(message)
+        elif status is not None and 400 <= status < 500:
+            log.warning(message)
+        elif path in HEALTH_PROBE_PATHS or path == METRICS_PATH:
             log.debug(message)
         else:
             log.info(message)
+
+    def log_error(self, fmt, *args):
+        # The stdlib funnels non-access diagnostics (request-line parse failures,
+        # send_error() annotations, socket timeouts) through log_error(), which
+        # by default forwards them to log_message() -- where a polled path would
+        # demote the diagnostic to DEBUG (issue #185). These describe a failure,
+        # so emit them at ERROR with the same bounded client context as the
+        # access lines. Formatting is best-effort: unusual arguments must never
+        # raise inside the logging path, so an unformattable diagnostic still
+        # logs, with its raw shape.
+        try:
+            line = fmt % args
+        except (TypeError, ValueError, KeyError):
+            line = f"{fmt} {args}"
+        log.error(f"{self.address_string()} - {line}")
 
     def _send_security_headers(self):
         """Baseline browser-protection headers on every response (issue #141).
@@ -605,7 +830,7 @@ class Handler(BaseHTTPRequestHandler):
     def _send_metrics(self):
         """Emit the Prometheus text-exposition body (issue #92); never raises.
 
-        ``render_metrics`` degrades the failed-task series to empty on a tracker
+        ``render_metrics`` degrades the error-backlog series to empty on a tracker
         read failure, so this is a pure 200 -- a scrape never reads 500.
         """
         body = render_metrics()
@@ -667,7 +892,40 @@ class Handler(BaseHTTPRequestHandler):
             f"{SESSION_COOKIE_NAME}={_session_signature(token)}; HttpOnly; SameSite=Strict; Path=/"
         )
 
+    # --- tokenless Host trust boundary (issue #178) -----------------------
+    def _tokenless_host_ok(self):
+        """Enforce the tokenless Host guard; True when the request may proceed.
+
+        With a WEBUI_TOKEN configured the existing bearer/session policy is the
+        access-control boundary -- and legitimate LAN/proxy hostnames must keep
+        working -- so this is a no-op there. In tokenless mode the loopback bind
+        is the only network boundary, so the single Host authority is validated
+        -- strictly, without DNS -- *before* any routing: an exact-loopback
+        authority passes; missing/duplicate/malformed authorities are refused
+        with 400 and syntactically valid non-loopback ones with 403, before any
+        loader or writer runs and before a cookie is issued. HTTP/1.0 requests
+        without a Host are refused too (400): the guard is not optional.
+        """
+        if _active_token():
+            return True
+        values = self.headers.get_all("Host") or []
+        if len(values) != 1:
+            self._send_json({"error": "missing or duplicate Host header"}, 400)
+            return False
+        verdict = _parse_host_authority(values[0])
+        if verdict == HOST_FOREIGN:
+            self._send_json({"error": "forbidden host"}, 403)
+            return False
+        if verdict != HOST_ALLOWED:
+            self._send_json({"error": "malformed Host header"}, 400)
+            return False
+        return True
+
     def do_POST(self):
+        # Tokenless Host trust boundary (issue #178): before any routing, so a
+        # foreign authority never reaches the write surface (or its 404/401).
+        if not self._tokenless_host_ok():
+            return
         parsed = urlparse(self.path)
         if parsed.path != "/api/config":
             self._send_json({"error": "unknown route"}, 404)
@@ -745,6 +1003,12 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"saved": True, "restart_required": True})
 
     def do_GET(self):
+        # Tokenless Host trust boundary (issue #178): before any routing --
+        # health probes included -- so a foreign authority never reaches a
+        # loader, a file read, or the cookie issuance below. A loopback probe
+        # passes the guard and keeps its unauthenticated 200.
+        if not self._tokenless_host_ok():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
@@ -761,10 +1025,11 @@ class Handler(BaseHTTPRequestHandler):
         # Operational scrape endpoint (issue #92): a minimal, stdlib-only Prometheus
         # text-exposition. Like the health probes it stays unauthenticated -- a
         # scraper must reach it without a token (a 401 would read as "unscrapable")
-        # -- and, like them, it is routed to DEBUG (see log_message) so a tight scrape
-        # loop never floods the operational log. It never raises and degrades to an
-        # empty failed-task series when the tracker is absent, so a scrape never
-        # reads 500 (which an orchestrator would read as "down").
+        # -- and, like them, its successful scrapes are routed to DEBUG (see
+        # log_message) so a tight scrape loop never floods the operational log. It
+        # never raises and degrades to an empty error-backlog series when the tracker
+        # is absent, so a scrape never reads 500 (which an orchestrator would read
+        # as "down").
         if path == METRICS_PATH:
             self._send_metrics()
             return
@@ -804,9 +1069,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config":
-            self._send_json(
-                {"environment": viewdata.DATA.env_name, "config": _redact_config()}
-            )
+            self._send_json({"environment": viewdata.DATA.env_name, "config": _redact_config()})
             return
 
         if path == "/api/tags":

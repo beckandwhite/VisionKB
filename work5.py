@@ -8,6 +8,7 @@ selected environment's ``duplicatefinder.jsonl`` without changing the tracker.
 
 import argparse
 import hashlib
+import logging
 import os
 import uuid
 from datetime import UTC, datetime
@@ -15,6 +16,13 @@ from datetime import UTC, datetime
 import config_loader
 import io_util
 import tracker
+
+# Operational logger (stdlib `logging`, same convention as backend.py /
+# frontend.py / tracker.py). Used by similarity_groups to flag a source that
+# cannot be stat'ed or hashed instead of silently skipping it (issue #183): a
+# skipped source makes the duplicate report incomplete, so the omission has to
+# be visible to the operator rather than hidden behind a normal summary.
+log = logging.getLogger("work5")
 
 
 def list_images(directory, extensions):
@@ -34,13 +42,30 @@ def hash_file(path, chunk_size=1024 * 1024):
 
 
 def similarity_groups(paths):
-    """Return exact duplicate groups keyed by SHA-256."""
+    """Return exact duplicate groups keyed by SHA-256.
+
+    The tolerant scan policy is kept -- a source that cannot be stat'ed or
+    hashed (image permissions, a failed network mount, or a file that vanished
+    after discovery) is skipped so it never aborts the dataset-wide scan -- but
+    each skip now emits one WARNING naming the source path, the failed
+    operation (``stat`` or ``hash``) and the exception, so an incomplete report
+    is never silent (issue #183). Readable duplicate groups are unaffected.
+    """
     by_hash = {}
     for path in paths:
+        operation = "stat"
         try:
             stat_result = os.stat(path)
+            operation = "hash"
             digest = hash_file(path)
-        except OSError:
+        except OSError as exc:
+            log.warning(
+                "skipping %s: %s failed (%s: %s)",
+                path,
+                operation,
+                type(exc).__name__,
+                exc,
+            )
             continue
         by_hash.setdefault(digest, []).append(
             {
@@ -72,6 +97,11 @@ def write_result(path, groups, source_count):
 
 
 def main():
+    # Level the operational trail first, in the same timestamp+level format
+    # backend.py and frontend.py use: a source skipped for an I/O failure then
+    # lands on stderr as a WARNING instead of hiding inside the normal stdout
+    # completion summary (issue #183). `logging` is stdlib.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="Work 5: find similar pictures")
     parser.add_argument(
         "-env",

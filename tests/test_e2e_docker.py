@@ -17,6 +17,7 @@ plain ``unittest discover`` smoke job never runs it.
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -131,13 +132,14 @@ class Stack:
         (self.images / "fixture.jpg").chmod(0o644)
 
         # Override only what a test must redirect: the workspace location (compose
-        # hard-codes ./workspace), host-gateway resolution on Linux, and a fast health
-        # interval so `up --wait` doesn't sit through the 30s production cadence.
+        # hard-codes ./workspace) and a fast health interval so `up --wait` doesn't
+        # sit through the 30s production cadence. Host routing (the
+        # host.docker.internal alias) comes from the shipped docker-compose.yml,
+        # not from here, so the E2E exercises the production path (issue #189).
         self.override = self.root / "override.yml"
         self.override.write_text(
             "services:\n"
             "  backend:\n"
-            "    extra_hosts: ['host.docker.internal:host-gateway']\n"
             "    volumes:\n"
             f"      - {self.workspace}:/app/.workspace\n"
             "  frontend:\n"
@@ -240,6 +242,42 @@ def test_containers_run_as_non_root(stack):
     for service in ("backend", "frontend"):
         out = stack.compose("run", "--rm", "--no-deps", "--entrypoint", "id", service, "-u")
         assert out.stdout.strip().splitlines()[-1] != "0", f"{service} runs as root"
+
+
+def test_backend_resolves_host_ollama_via_shipped_compose(stack, ollama):
+    """The shipped docker-compose.yml alone gives the backend container a
+    resolvable host.docker.internal alias -- the default OLLAMA_BASE_URL
+    endpoint depends on it on both Docker Desktop and native Linux Docker
+    (issue #189). No test-only host mapping is involved."""
+    # The shipped service config renders the host-gateway mapping for the
+    # backend (the separator's exact spelling varies across compose versions).
+    rendered = subprocess.run(
+        ["docker", "compose", "-f", str(REPO_ROOT / "docker-compose.yml"), "config"],
+        cwd=REPO_ROOT,
+        env=stack.env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    assert re.search(r"host\.docker\.internal[:=]host-gateway", rendered.stdout), rendered.stdout
+
+    # The backend container can actually resolve the alias and reach the fake
+    # host Ollama through it, using only the shipped routing.
+    script = (
+        "import socket, sys, urllib.request\n"
+        "ip = socket.gethostbyname('host.docker.internal')\n"
+        "print('resolved host.docker.internal ->', ip)\n"
+        f"status = urllib.request.urlopen("
+        f"'http://host.docker.internal:{ollama.port}/api/tags', timeout=5).status\n"
+        "print('fake ollama status ->', status)\n"
+        "sys.exit(0 if status == 200 else 1)\n"
+    )
+    probe = stack.compose(
+        "run", "--rm", "--no-deps", "--entrypoint", "python", "backend", "-c", script
+    )
+    assert "resolved host.docker.internal ->" in probe.stdout
+    assert "fake ollama status -> 200" in probe.stdout
 
 
 def test_backend_container_processes_image_end_to_end(stack, pipeline_run, ollama):

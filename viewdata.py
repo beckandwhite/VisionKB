@@ -341,7 +341,9 @@ class ViewData:
             )
             total_attempted = total_ok + error_count
             extra["empty_result_rate"] = round(empty / total_ok, 3) if total_ok else None
-            extra["error_rate"] = round(error_count / total_attempted, 3) if total_attempted else None
+            extra["error_rate"] = (
+                round(error_count / total_attempted, 3) if total_attempted else None
+            )
 
         return {
             "environment": self.env_name,
@@ -376,7 +378,9 @@ class ViewData:
         work2_results = results.get("work2") or {}
         wiki = self.load_wiki()
         task_by_source = {
-            task.get("source_key"): task for task in tasks.values() if task.get("work_name") == "work1"
+            task.get("source_key"): task
+            for task in tasks.values()
+            if task.get("work_name") == "work1"
         }
 
         rows = []
@@ -468,14 +472,12 @@ class ViewData:
             {},
         )
         legacy = self.load_annotations().get(source.get("filename"), {})
-        all_results = self.load_work_results()
+        self.load_work_results()
         result = self._work_result("work1", source_key)
         output = result.get("output") or {}
         answer = output.get("answer") or legacy.get("caption") or ""
         ocr = (
-            _work2_ocr_text(self._work_result("work2", source_key))
-            or legacy.get("OCR_text")
-            or []
+            _work2_ocr_text(self._work_result("work2", source_key)) or legacy.get("OCR_text") or []
         )
         return {
             "source_key": source_key,
