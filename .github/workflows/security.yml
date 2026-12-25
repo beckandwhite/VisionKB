@@ -66,6 +66,8 @@ jobs:
   # (LOW..CRITICAL), which is a safe superset of the "fail on HIGH/CRITICAL"
   # intent. Runs on a GitHub-hosted runner per the self-hosted-runner policy
   # (SECURITY.md): no untrusted/PR code executes on the private LAN runner.
+  # Audit the hashed runtime lock and unhashed dev requirements separately:
+  # pip cannot resolve both together in its automatic require-hashes mode.
   pip-audit:
     name: pip-audit dependency-CVE scan
     runs-on: ubuntu-latest
@@ -77,7 +79,7 @@ jobs:
       - name: set up python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15"
+          python-version: "3.14"
           cache: "pip"
           cache-dependency-path: |
             requirements-dev.txt
@@ -85,5 +87,9 @@ jobs:
             .github/workflows/security.yml
       - name: install pip-audit
         run: pip install 'pip-audit==2.10.1'
-      - name: audit dependencies
-        run: pip-audit -r requirements.txt -r requirements-dev.txt
+      - name: audit locked runtime dependencies
+        id: runtime_audit
+        run: pip-audit -r requirements.lock
+      - name: audit dev tooling dependencies
+        if: ${{ !cancelled() && steps.runtime_audit.outcome != 'skipped' }}
+        run: pip-audit -r requirements-dev.txt
