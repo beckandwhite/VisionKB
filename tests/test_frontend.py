@@ -5,11 +5,11 @@ The service must leave a levelled, time-stamped operational trail:
   * health/liveness probes are routed to DEBUG so a tight poller never floods the log;
   * the startup banner is emitted via the logger, not `print`.
 
-It must also expose a standard, scrapable metrics surface (issue #92): a
+It must also expose a standard, scrapable metrics surface (issue #92/#182): a
 `GET /metrics` Prometheus text-exposition carrying a per-route request-duration
-histogram and a per-work failed-task counter. Like the health probes it is
+histogram and a per-work current-error gauge. Like the health probes it is
 unauthenticated (a scraper must reach it), routed to DEBUG, and never raises --
-degrading to an empty failed-task series when the tracker is absent.
+degrading to an empty current-error series when the tracker is absent.
 
 And every response helper must carry the baseline browser-protection headers
 (issue #141): X-Content-Type-Options, Referrer-Policy, and X-Frame-Options.
@@ -422,7 +422,7 @@ class TestMetricsSurface(unittest.TestCase):
 
     A minimal, stdlib-only Prometheus text-exposition. It must be unauthenticated
     (a scraper must reach it), routed to DEBUG so a tight scrape loop never floods
-    the INFO log, and must never raise -- degrading to an empty failed-task series
+    the INFO log,     and must never raise -- degrading to an empty current-error series
     when the tracker is absent, so a scrape never reads 500.
     """
 
@@ -449,7 +449,8 @@ class TestMetricsSurface(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("text/plain", ctype)
         self.assertIn("http_request_duration_seconds", body)
-        self.assertIn("tasks_failed_total", body)
+        self.assertIn("# TYPE tasks_in_error gauge", body)
+        self.assertNotIn("tasks_failed_total", body)
 
     def test_metrics_route_unauthenticated_even_with_token(self):
         # A scraper must reach the surface without a token; a 401 would read as
@@ -465,13 +466,36 @@ class TestMetricsSurface(unittest.TestCase):
                 self.assertEqual(err.code, 401)
 
     def test_metrics_never_raises_without_tracker(self):
-        # A missing tracker must not 500 the scrape -- the failed-task series degrades
+        # A missing tracker must not 500 the scrape -- the current-error series degrades
         # to empty and the request-duration histogram is emitted regardless.
         server = self._start_server()
         with mock.patch.object(viewdata.DATA, "tracker_path", None):
             status, body, _ = self._get_text(server, "/metrics")
         self.assertEqual(status, 200, "a missing tracker must not 500 the scrape")
         self.assertIn("http_request_duration_seconds", body)
+        self.assertIn("# TYPE tasks_in_error gauge", body)
+
+    def test_metrics_route_tracks_retries_to_zero_on_real_scrape(self):
+        tasks = {
+            "a": {"work_name": "work1", "status": "error"},
+            "b": {"work_name": "work1", "status": "error"},
+            "c": {"work_name": "work2", "status": "finished"},
+        }
+        server = self._start_server()
+        with mock.patch.object(viewdata.DATA, "load_tracker", return_value=({}, tasks, {})):
+            _, body, _ = self._get_text(server, "/metrics")
+            self.assertIn('tasks_in_error{work="work1"} 2', body)
+            self.assertIn('tasks_in_error{work="work2"} 0', body)
+
+            tasks["b"]["status"] = "finished"
+            _, body, _ = self._get_text(server, "/metrics")
+            self.assertIn('tasks_in_error{work="work1"} 1', body)
+
+            tasks["a"]["status"] = "finished"
+            _, body, _ = self._get_text(server, "/metrics")
+            self.assertIn('tasks_in_error{work="work1"} 0', body)
+            self.assertIn('tasks_in_error{work="work2"} 0', body)
+            self.assertNotIn("tasks_failed_total", body)
 
     def test_request_duration_histogram_records_route(self):
         server = self._start_server()
@@ -506,7 +530,7 @@ class TestMetricsSurface(unittest.TestCase):
 class TestMetricsRendering(unittest.TestCase):
     """The pure helpers behind the two series (no server, no tracker)."""
 
-    def test_count_failed_tasks_tallies_error_status_by_work(self):
+    def test_count_tasks_in_error_tracks_error_backlog_by_work(self):
         tasks = {
             "a": {"work_name": "work1", "status": "error", "last_error": "boom"},
             "b": {"work_name": "work1", "status": "error"},
@@ -514,30 +538,48 @@ class TestMetricsRendering(unittest.TestCase):
             "d": {"work_name": "work1", "status": "finished"},
             "e": {"work_name": "work1", "status": "pending"},
         }
-        self.assertEqual(frontend.count_failed_tasks(tasks), {"work1": 2, "work2": 1})
+        self.assertEqual(frontend.count_tasks_in_error(tasks), {"work1": 2, "work2": 1})
+        tasks["b"]["status"] = "finished"
+        self.assertEqual(frontend.count_tasks_in_error(tasks), {"work1": 1, "work2": 1})
+        tasks["a"]["status"] = "finished"
+        tasks["c"]["status"] = "finished"
+        self.assertEqual(frontend.count_tasks_in_error(tasks), {"work1": 0, "work2": 0})
 
-    def test_count_failed_tasks_ignores_non_dict_and_degrades_to_empty(self):
+    def test_count_tasks_in_error_ignores_non_dict_and_preserves_zero_work(self):
         # Non-dict values and an empty map must never raise; empty -> empty mapping
         # (the "empty series on tracker absence" degradation).
-        self.assertEqual(frontend.count_failed_tasks({}), {})
+        self.assertEqual(frontend.count_tasks_in_error({}), {})
         self.assertEqual(
-            frontend.count_failed_tasks({"x": "not-a-dict"}),
+            frontend.count_tasks_in_error({"x": "not-a-dict"}),
             {},
         )
-        self.assertEqual(frontend.count_failed_tasks({"x": {"status": "error"}}), {"unknown": 1})
+        self.assertEqual(
+            frontend.count_tasks_in_error(
+                {
+                    "x": {"status": "error"},
+                    "y": {"work_name": "work1", "status": "finished"},
+                }
+            ),
+            {"unknown": 1, "work1": 0},
+        )
 
     def test_render_metrics_degrades_to_empty_series_on_tracker_absence(self):
         # A tracker read that raises (here: an uninitialised path) degrades the
-        # failed-task series to empty without raising.
+        # current-error series to empty without raising.
         with mock.patch.object(viewdata.DATA, "tracker_path", None):
             body = frontend.render_metrics().decode("utf-8")
-        self.assertNotIn("tasks_failed_total{", body)
-        self.assertIn("# TYPE tasks_failed_total counter", body)
+        self.assertNotIn("tasks_in_error{", body)
+        self.assertIn("# TYPE tasks_in_error gauge", body)
 
-    def test_render_metrics_emits_failed_tasks_from_task_map(self):
-        tasks = {"a": {"work_name": "work1", "status": "error"}}
+    def test_render_metrics_emits_current_errors_and_zero_from_task_map(self):
+        tasks = {
+            "a": {"work_name": "work1", "status": "error"},
+            "b": {"work_name": "work2", "status": "finished"},
+        }
         body = frontend.render_metrics(tasks=tasks).decode("utf-8")
-        self.assertIn('tasks_failed_total{work="work1"} 1', body)
+        self.assertIn('tasks_in_error{work="work1"} 1', body)
+        self.assertIn('tasks_in_error{work="work2"} 0', body)
+        self.assertNotIn("tasks_failed_total", body)
 
     def test_route_label_bounded_and_prefixes_thumb(self):
         self.assertEqual(frontend._route_label("/api/overview?work=work1"), "/api/overview")

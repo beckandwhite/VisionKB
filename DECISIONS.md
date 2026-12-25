@@ -110,10 +110,13 @@ date the doc entered git. `→` names the source doc.
   + `GET /api/logs`) is not a *standard, scrapable* per-request surface, so this adds
   exactly two series in the Prometheus text format with **no new dependency** (runtime
   stays stdlib-only, DECISIONS #35 / #33): a per-route `http_request_duration_seconds`
-  histogram and a per-work `tasks_failed_total` counter (from the `status == "error"`
-  tally). The surface is unauthenticated (a scraper must reach it), DEBUG-routed (a
-  tight scrape loop must not flood INFO), and must **never raise** — degrading to an
-  empty `tasks_failed_total` series on tracker absence. **A metrics library
+  histogram and a per-work `tasks_in_error` gauge (the current
+  `status == "error"` backlog; corrected from a counter by #182). The surface is
+  unauthenticated (a scraper must reach it), DEBUG-routed (a tight scrape loop must
+  not flood INFO), and must **never raise** — degrading to an empty
+  `tasks_in_error` series on tracker absence. Every work represented by a
+  dictionary task is emitted, including zero, but this series does not preserve
+  failure attempts repaired between scrapes. **A metrics library
   (`prometheus_client`/`statsd`/OpenTelemetry) is deferred** — the only remaining
   decision for this `human-review` item is whether to later override stdlib-only; that
   choice is recorded in the `#92` entry (Part 2).
@@ -395,11 +398,23 @@ autonomous run makes; routine unambiguous steps need no entry. Group under a
 
 ## #92 — No metrics library: add minimal instrumentation (design decision)
 
-- **2026-12-11** · executor: obs worker (D72NQ7W67L/qwen3.8-27b-mlx, local) · Added a minimal, **stdlib-only** `GET /metrics` Prometheus text-exposition to `frontend.py` `do_GET` (before the `/api/*` gate) emitting exactly the two series the issue asks for: a per-route `http_request_duration_seconds` histogram (accumulated per request in `handle_one_request`) and a per-work `tasks_failed_total` counter (derived from the tracker's `status == "error"` tally via `count_failed_tasks`). **No new dependency** — the runtime stays stdlib-only per DECISIONS #35 / #33.
+- **2026-12-11** · executor: obs worker (D72NQ7W67L/qwen3.8-27b-mlx, local) · Added a minimal, **stdlib-only** `GET /metrics` Prometheus text-exposition to `frontend.py` `do_GET` (before the `/api/*` gate) emitting exactly the two series the issue asks for: a per-route `http_request_duration_seconds` histogram (accumulated per request in `handle_one_request`) and a current error-backlog snapshot. **No new dependency** — the runtime stays stdlib-only per DECISIONS #35 / #33.
   **Decision (design call recorded here, per the acceptance criteria):** the **stdlib `/metrics` text endpoint was chosen over a metrics library** (`prometheus_client`/`statsd`/OpenTelemetry). The two series the issue names are trivial to render by hand in the Prometheus text format, so a dependency buys nothing but a new supply-chain surface — the explicit reason the issue flags a library as a deliberate exception to stdlib-only. The library alternative remains **deferred** pending a human decision to override stdlib-only.
   **Alternatives considered:** (a) `prometheus_client` on the main router + a failed-job counter — *rejected* for this pass: it violates the stdlib-only rule and is the issue's explicit "only if the team decides" path; (b) raw `_tracker.json` telemetry already exposed via `GET /api/telemetry` + `GET /api/logs` — *insufficient*: it is per-task latency, not a *standard, scrapable* per-request surface, which is the gap this issue closes.
   **Decision:** `http_request_duration_seconds` is a real Prometheus histogram (cumulative `le` buckets over the standard boundaries `0.005..10` + `Inf`, plus `_sum`/`_count`), labelled by route. The `/thumb/` route collapses to its prefix and a blank/malformed target to `"-"`, bounding label cardinality (the per-file tail would otherwise explode it). Label values are escaped (`_metric_label`) so a crafted path cannot inject a line or break the exposition format.
   **Decision:** the surface is **unauthenticated**, like the health probes -- a scraper must reach it without a token (a 401 reads as "unscrapable"), and it is routed to DEBUG in `log_message` so a tight scrape loop never floods the INFO log. It exposes only aggregate counts + durations (no per-task content / PII), so leaving it open is safe.
-  **Decision:** the surface **never raises** and **degrades to an empty failed-task series on tracker absence** (the acceptance criterion). A tracker-read failure (e.g. an uninitialised path) is caught and logged at DEBUG, emitting no `tasks_failed_total{...}` line rather than 500ing the scrape; the in-process request-duration histogram is emitted regardless. No new silent path: the empty series is the *documented* empty state, not a swallowed error.
+  **Decision:** the surface **never raises** and **degrades to an empty error-backlog series on tracker absence** (the acceptance criterion). A tracker-read failure (e.g. an uninitialised path) is caught and logged at DEBUG, emitting no `tasks_in_error{...}` line rather than 500ing the scrape; the in-process request-duration histogram is emitted regardless. No new silent path: the empty series is the *documented* empty state, not a swallowed error.
   **Human-review note:** this issue is labelled `human-review` because adding *any* metrics surface is in tension with the stdlib-only rule. This pass implements the issue's **preferred** path (stdlib, no dependency), which respects that rule; the only remaining human decision is whether to *later* adopt a metrics library. That decision is recorded here so the `human-review` criterion ("recorded the choice in DECISIONS.md") is met without pulling a dependency.
-  **Verification:** `python -m unittest discover -s tests` passes (178 tests, +9 new in `tests/test_frontend.py`: `TestMetricsSurface` + `TestMetricsRendering`); `ruff check`/`ruff format --check` (repo-wide) and `bandit -r frontend.py` are clean. A real `ThreadingHTTPServer` confirms `GET /metrics` returns 200 `text/plain; version=0.0.4`, is unauthenticated even with `WEBUI_TOKEN` set, records a prior `/health` request in the histogram, and degrades to an empty `tasks_failed_total` series when `TRACKER_PATH` is `None` without raising.
+  **Verification:** `python -m unittest discover -s tests` passes (178 tests, +9 new in `tests/test_frontend.py`: `TestMetricsSurface` + `TestMetricsRendering`); `ruff check`/`ruff format --check` (repo-wide) and `bandit -r frontend.py` are clean. A real `ThreadingHTTPServer` confirms `GET /metrics` returns 200 `text/plain; version=0.0.4`, is unauthenticated even with `WEBUI_TOKEN` set, records a prior `/health` request in the histogram, and degrades to an empty error-backlog series when `TRACKER_PATH` is `None` without raising.
+
+- **2026-12-25 · Current error backlog is a gauge, not a cumulative counter
+  (#182).** `tasks_failed_total` incorrectly suggested durable failed-attempt
+  history although it only counted tasks currently in `error`; retrying a task
+  could decrement or remove a counter series between scrapes. **Breaking
+  migration:** the endpoint now emits `tasks_in_error` with TYPE `gauge` and no
+  compatibility `tasks_failed_total` series. Replace `rate()`/`increase()`
+  expressions with current-state gauge queries. Every work represented by a
+  dictionary task in the current tracker snapshot emits one sample, including
+  zero when its error backlog is empty; missing names use `unknown`, and
+  non-dictionary entries are ignored. The tracker still supplies only a current
+  snapshot, so the application deliberately does not invent failed-attempt history.
