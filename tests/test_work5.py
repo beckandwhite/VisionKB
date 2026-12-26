@@ -17,17 +17,23 @@ Covered:
                             chunk sizes) agrees with a single-shot read.
     * ``similarity_groups`` -- identical bytes share one group; the
                             "keep only groups with > 1 member" invariant; a file
-                            that vanishes before hashing is skipped, not crashed.
+                            that vanishes before hashing is skipped, not crashed;
+                            and every skipped source (stat/hash OSError) emits one
+                            WARNING naming the path, operation and exception while
+                            the readable groups survive (issue #183).
     * ``write_result``   -- one record per group with the full schema, a unique
                             run_id per call, and an atomic write that leaves no
                             stray temp file on success and cleans it up on error.
     * ``main``           -- the CLI honours the explicit flags and the config
-                            defaults, and prints the expected summary.
+                            defaults, prints the expected summary, and arms the
+                            shared timestamp+level log format (mocked, so the
+                            process-wide logger is never reconfigured).
 """
 
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -46,6 +52,13 @@ if str(REPO_ROOT) not in sys.path:
 import config_loader  # noqa: E402
 import io_util  # noqa: E402
 import work5  # noqa: E402
+
+# Keep the suite hermetic whatever the class-execution order: a NullHandler on
+# the root logger makes the logging.basicConfig() in work5.main() a no-op under
+# test, so the producer's log records never leak to the console (issue #183).
+# Tests that assert on log records use self.assertLogs(), which captures on the
+# named logger directly and is immune to this.
+logging.getLogger().addHandler(logging.NullHandler())
 
 
 class Work5TestCase(unittest.TestCase):
@@ -189,10 +202,110 @@ class TestSimilarityGroups(Work5TestCase):
     def test_file_missing_before_hashing_is_skipped_not_crashed(self):
         a, b, _ = self._identical_pair(self.tmp, data=b"same" * 128)
         ghost = str(self.tmp / "vanished_9.jpg")  # listed but gone before hashing
-        groups = work5.similarity_groups([str(a), str(b), ghost])
+        with self.assertLogs("work5", level="WARNING") as logs:
+            groups = work5.similarity_groups([str(a), str(b), ghost])
         self.assertEqual(len(groups), 1, "the vanished file is skipped, the pair survives")
         all_keys = {m["source_key"] for members in groups.values() for m in members}
         self.assertNotIn(ghost, all_keys, "the vanished file is absent from every group")
+        # A source that vanished after discovery is incomplete scan input, not
+        # an expected optional artifact: it must be diagnosed rather than
+        # silently skipped (issue #183).
+        self.assertEqual(len(logs.output), 1, "exactly one WARNING for the vanished source")
+        self.assertIn(ghost, logs.output[0], "the WARNING names the source path")
+        self.assertIn("stat", logs.output[0], "the WARNING names the failed operation")
+        self.assertIn("FileNotFoundError", logs.output[0], "the WARNING names the exception")
+
+    def test_stat_permission_error_warns_and_skips_source(self):
+        # A source whose stat fails (e.g. image permissions) is skipped with a
+        # WARNING naming the path, the operation and the exception, while the
+        # readable duplicate pair still forms its group (issue #183). os.stat is
+        # mocked so no real permission change is needed.
+        a, b, _ = self._identical_pair(self.tmp, data=b"same" * 128)
+        locked = self._write(self.tmp, "locked.jpg", b"locked-bytes")
+        real_stat = os.stat
+
+        def guarded_stat(path, *args, **kwargs):
+            if str(path) == str(locked):
+                raise PermissionError(13, "Permission denied")
+            return real_stat(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(work5.os, "stat", side_effect=guarded_stat),
+            self.assertLogs("work5", level="WARNING") as logs,
+        ):
+            groups = work5.similarity_groups([str(a), str(b), str(locked)])
+
+        self.assertEqual(len(logs.output), 1, "exactly one WARNING for the locked source")
+        self.assertIn(str(locked), logs.output[0], "the WARNING names the source path")
+        self.assertIn("stat", logs.output[0], "the WARNING names the failed operation")
+        self.assertIn("PermissionError", logs.output[0], "the WARNING names the exception")
+        self.assertEqual(len(groups), 1, "the readable duplicate pair survives")
+        members = next(iter(groups.values()))
+        self.assertEqual({m["source_key"] for m in members}, {str(a), str(b)})
+
+    def test_hash_oserror_warns_and_skips_source(self):
+        # A source whose hash/read fails is skipped with a WARNING naming the
+        # path, the operation and the exception; the readable pair survives
+        # (issue #183). hash_file is mocked so no real I/O error is needed.
+        a, b, _ = self._identical_pair(self.tmp, data=b"same" * 128)
+        broken = self._write(self.tmp, "broken.jpg", b"broken-bytes")
+        real_hash = work5.hash_file
+
+        def guarded_hash(path, *args, **kwargs):
+            if str(path) == str(broken):
+                raise OSError(5, "I/O error")
+            return real_hash(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(work5, "hash_file", side_effect=guarded_hash),
+            self.assertLogs("work5", level="WARNING") as logs,
+        ):
+            groups = work5.similarity_groups([str(a), str(b), str(broken)])
+
+        self.assertEqual(len(logs.output), 1, "exactly one WARNING for the broken source")
+        self.assertIn(str(broken), logs.output[0], "the WARNING names the source path")
+        self.assertIn("hash", logs.output[0], "the WARNING names the failed operation")
+        self.assertIn("OSError", logs.output[0], "the WARNING names the exception")
+        self.assertEqual(len(groups), 1, "the readable duplicate pair survives")
+        members = next(iter(groups.values()))
+        self.assertEqual({m["source_key"] for m in members}, {str(a), str(b)})
+
+    def test_mixed_scan_warns_per_skipped_source_and_keeps_readable_groups(self):
+        # A scan mixing readable and unreadable sources emits one WARNING per
+        # skipped source (here a stat failure and a hash failure) and keeps the
+        # readable duplicate group intact (issue #183).
+        a, b, _ = self._identical_pair(self.tmp, data=b"same" * 128)
+        locked = self._write(self.tmp, "locked.jpg", b"locked-bytes")
+        unreadable = self._write(self.tmp, "unreadable.jpg", b"unreadable-bytes")
+        real_stat = os.stat
+        real_hash = work5.hash_file
+
+        def guarded_stat(path, *args, **kwargs):
+            if str(path) == str(locked):
+                raise PermissionError(13, "Permission denied")
+            return real_stat(path, *args, **kwargs)
+
+        def guarded_hash(path, *args, **kwargs):
+            if str(path) == str(unreadable):
+                raise OSError(5, "I/O error")
+            return real_hash(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(work5.os, "stat", side_effect=guarded_stat),
+            mock.patch.object(work5, "hash_file", side_effect=guarded_hash),
+            self.assertLogs("work5", level="WARNING") as logs,
+        ):
+            groups = work5.similarity_groups([str(a), str(b), str(locked), str(unreadable)])
+
+        self.assertEqual(len(logs.output), 2, "one WARNING per skipped source")
+        joined = "\n".join(logs.output)
+        self.assertIn(str(locked), joined, "the stat-failed source is named")
+        self.assertIn("PermissionError", joined, "the stat exception is named")
+        self.assertIn(str(unreadable), joined, "the hash-failed source is named")
+        self.assertIn("OSError", joined, "the hash exception is named")
+        self.assertEqual(len(groups), 1, "the readable duplicate pair survives")
+        members = next(iter(groups.values()))
+        self.assertEqual({m["source_key"] for m in members}, {str(a), str(b)})
 
 
 class TestWriteResult(Work5TestCase):
@@ -345,6 +458,40 @@ class TestMain(Work5TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["duplicate_count"], 2)
         self.assertIn(str(expected), summary)
+
+    def test_main_arms_shared_timestamp_level_log_format(self):
+        # The CLI must configure the shared timestamp+level log format so a
+        # source skipped for an I/O failure lands on stderr as a WARNING instead
+        # of hiding inside the stdout summary (issue #183). ``basicConfig`` is
+        # mocked here so verifying the setup never reconfigures the process-wide
+        # root logger for the rest of the suite, and the stdout summary is kept.
+        src = self.tmp / "src"
+        src.mkdir()
+        self._write(src, "p1.jpg", b"dup" * 1024)
+        self._write(src, "p2.jpg", b"dup" * 1024)  # a duplicate pair
+        env_dir = self.tmp / "env"
+        env_dir.mkdir()
+        fake_config = {
+            "supported_images": ["jpg"],
+            "source_dir": [str(src)],
+            "env_dir": env_dir,
+        }
+        captured = io.StringIO()
+        with (
+            mock.patch.object(
+                work5.config_loader, "resolve_environment", return_value=("default", fake_config)
+            ),
+            mock.patch.object(sys, "argv", ["work5.py"]),
+            mock.patch.object(logging, "basicConfig") as basic_config,
+            redirect_stdout(captured),
+        ):
+            work5.main()
+        basic_config.assert_called_once_with(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+        )
+        # The successful summary stays on stdout alongside the logging setup.
+        self.assertIn("Duplicate scan", captured.getvalue())
+        self.assertIn("2 picture(s)", captured.getvalue())
 
 
 if __name__ == "__main__":

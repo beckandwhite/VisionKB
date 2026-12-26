@@ -17,12 +17,19 @@ Stdlib-only and Python 3.11-safe.
 
 import hashlib
 import json
+import logging
 import os
 from datetime import datetime, timezone
 
 import io_util
 
 UTC = timezone.utc
+
+# Operational logger (stdlib `logging`, same convention as frontend.py /
+# backend.py). Used by load_registry to flag a tracker file that exists but
+# cannot be read, parsed, or carries an unrecognized schema version, instead of
+# silently discarding the authoritative pipeline state.
+log = logging.getLogger("tracker")
 
 SCHEMA_VERSION = 3
 
@@ -116,7 +123,12 @@ def file_key(path):
 def load_registry(path):
     """Load the versioned generic tracker payload.
 
-    Invalid, missing, or legacy payloads return an empty schema-3 registry.
+    A missing file (normal first run) returns an empty schema-3 registry
+    silently. A file that exists but cannot be read or parsed -- an I/O error
+    (bind-mount / permission problem) or corrupt JSON -- or carries an
+    unrecognized schema version returns the same empty registry but emits a
+    WARNING with the path and reason first, so "history was lost" is
+    distinguishable from "no history yet".
     """
     payload = {"schema_version": SCHEMA_VERSION, "sources": {}, "tasks": {}, "runs": {}}
     if not os.path.exists(path):
@@ -124,7 +136,8 @@ def load_registry(path):
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-    except (json.JSONDecodeError, ValueError, TypeError, OSError):
+    except (json.JSONDecodeError, ValueError, TypeError, OSError) as exc:
+        log.warning("tracker %s could not be read (%s); starting from an empty registry", path, exc)
         return payload
     if data.get("schema_version") == SCHEMA_VERSION:
         sources = data.get("sources")
@@ -136,6 +149,11 @@ def load_registry(path):
                 "tasks": tasks,
                 "runs": data.get("runs") if isinstance(data.get("runs"), dict) else {},
             }
+    log.warning(
+        "tracker %s has unrecognized schema_version %r; starting from an empty registry",
+        path,
+        data.get("schema_version"),
+    )
     return payload
 
 

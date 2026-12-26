@@ -216,6 +216,61 @@ class TestLoadRegistry(unittest.TestCase):
             self.assertEqual(loaded["schema_version"], 3)
 
 
+class TestLoadRegistryWarning(unittest.TestCase):
+    """Issue #146: a lost tracker must be distinguishable from no history yet."""
+
+    def test_absent_file_stays_silent(self):
+        with mock.patch.object(tracker.log, "warning") as warn:
+            self.assertEqual(tracker.load_registry("/no/such/file/registry.json"), EMPTY)
+        warn.assert_not_called()
+
+    def test_corrupt_json_warns_with_path_and_reason(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "registry.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{ not valid json")
+            with self.assertLogs("tracker", level="WARNING") as ctx:
+                self.assertEqual(tracker.load_registry(path), EMPTY)
+        self.assertEqual(len(ctx.output), 1)
+        self.assertIn(path, ctx.output[0])
+        self.assertIn("could not be read", ctx.output[0])
+
+    def test_legacy_schema_version_warns_with_path_and_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "registry.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"schema_version": 2, "sources": {"k": 1}}, fh)
+            with self.assertLogs("tracker", level="WARNING") as ctx:
+                self.assertEqual(tracker.load_registry(path), EMPTY)
+        self.assertEqual(len(ctx.output), 1)
+        self.assertIn(path, ctx.output[0])
+        self.assertIn("unrecognized schema_version", ctx.output[0])
+
+    def test_unreadable_file_warns(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "registry.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            os.chmod(path, 0o000)
+            try:
+                with self.assertLogs("tracker", level="WARNING") as ctx:
+                    self.assertEqual(tracker.load_registry(path), EMPTY)
+            finally:
+                os.chmod(path, 0o644)
+        self.assertEqual(len(ctx.output), 1)
+        self.assertIn(path, ctx.output[0])
+        self.assertIn("could not be read", ctx.output[0])
+
+    def test_valid_file_emits_no_warning(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "registry.json")
+            tracker.save_tracker(path, {"schema_version": 3, "sources": {"k": {}}, "tasks": {}})
+            with mock.patch.object(tracker.log, "warning") as warn:
+                loaded = tracker.load_registry(path)
+            warn.assert_not_called()
+        self.assertEqual(loaded["sources"], {"k": {}})
+
+
 class TestSaveTracker(unittest.TestCase):
     def test_non_dict_payload_is_a_noop(self):
         with tempfile.TemporaryDirectory() as d:

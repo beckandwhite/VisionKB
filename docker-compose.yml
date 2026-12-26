@@ -7,6 +7,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
+    # Native Linux Docker does not define host.docker.internal itself (only
+    # Docker Desktop does); this alias maps it to the host's gateway so the
+    # default OLLAMA_BASE_URL below works on Linux Docker too (issue #189).
+    # Note: name resolution alone does not make a loopback-only host Ollama
+    # reachable -- on native Linux it must listen on an interface reachable
+    # from the Docker bridge, per the operator's firewall policy.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./workspace:/app/.workspace
       - ${SOURCE_IMAGES_DIR:-./images}:/data/images:ro
