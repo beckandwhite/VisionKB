@@ -61,10 +61,19 @@ jobs:
   # Dependency-CVE scan (issue #84): closes the #30 deferral. The runtime now
   # takes third-party deps (pillow, pillow-heif, spacy), so a vulnerable
   # declared or transitive dependency would otherwise ship undetected.
-  # pip-audit resolves the pinned requirements against the PyPI advisory DB;
-  # it has no severity filter, so it fails the build on ANY known vuln
-  # (LOW..CRITICAL), which is a safe superset of the "fail on HIGH/CRITICAL"
-  # intent. Runs on a GitHub-hosted runner per the self-hosted-runner policy
+  # The audit checks the dependency set the backend image actually ships: the
+  # hashed requirements.lock that Dockerfile.backend installs, under the same
+  # Python 3.14 interpreter (issue #188). Auditing the floating
+  # requirements.txt on 3.15 could go green once an upstream publishes a fixed
+  # release while the shipped locked set stays vulnerable, and never validates
+  # the shipped interpreter's dependency resolution. The two manifests are
+  # audited in separate pip-audit invocations: pip-audit feeds every -r file
+  # into one pip resolution, and pip turns on --require-hashes automatically
+  # when any requirement is hashed -- the hashed lock and the unhashed dev
+  # manifest cannot share a single invocation (issue #188). Each invocation
+  # still fails the job on ANY known vuln (LOW..CRITICAL, pip-audit has no
+  # severity filter), a safe superset of the "fail on HIGH/CRITICAL" intent.
+  # Runs on a GitHub-hosted runner per the self-hosted-runner policy
   # (SECURITY.md): no untrusted/PR code executes on the private LAN runner.
   pip-audit:
     name: pip-audit dependency-CVE scan
@@ -77,7 +86,7 @@ jobs:
       - name: set up python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15"
+          python-version: "3.14"
           cache: "pip"
           cache-dependency-path: |
             requirements-dev.txt
@@ -85,5 +94,7 @@ jobs:
             .github/workflows/security.yml
       - name: install pip-audit
         run: pip install 'pip-audit==2.10.1'
-      - name: audit dependencies
-        run: pip-audit -r requirements.txt -r requirements-dev.txt
+      - name: audit locked runtime dependencies
+        run: pip-audit -r requirements.lock
+      - name: audit dev tooling dependencies
+        run: pip-audit -r requirements-dev.txt
