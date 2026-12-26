@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,12 +27,33 @@ def load_defaults() -> dict[str, Any]:
     return dict(loaded)
 
 
+_ENV_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def validate_env_name(name: str) -> str:
+    """Return ``name`` if it is a safe environment name, else raise ``ValueError``.
+
+    Mirrors ``validate_name`` in ``environment_admin.sh``: only ``[A-Za-z0-9._-]``,
+    no ``..`` anywhere, and no leading dot, so a name can never contain a path
+    separator or resolve outside ``.workspace/``. The root sentinel (``""``/``None``)
+    is *not* a name; ``env_dir`` / ``config_path_for`` handle it before validating."""
+    text = "" if name is None else str(name)
+    if not text:
+        raise ValueError("Invalid environment name: it must not be empty.")
+    if text.startswith(".") or ".." in text or not _ENV_NAME_RE.fullmatch(text):
+        raise ValueError(
+            f"Invalid environment name {text!r}: use only letters, digits, '.', '_' "
+            "and '-' (no '/', no '..', and no leading dot)."
+        )
+    return text
+
+
 def env_dir(env: str) -> Path:
     """Map an environment name to its directory; the root sentinel is the default."""
     env = str(env or ROOT_ENV)
     if env == ROOT_ENV:
         return WORKSPACE_DIR
-    return WORKSPACE_DIR / env
+    return WORKSPACE_DIR / validate_env_name(env)
 
 
 def config_path_for(env: str) -> Path:
@@ -39,7 +61,7 @@ def config_path_for(env: str) -> Path:
     env = str(env or ROOT_ENV)
     if env == ROOT_ENV:
         return ROOT_CONFIG_PATH
-    return WORKSPACE_DIR / env / "config.json"
+    return WORKSPACE_DIR / validate_env_name(env) / "config.json"
 
 
 def available_environments() -> list:
