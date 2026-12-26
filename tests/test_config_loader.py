@@ -9,18 +9,11 @@ is redirected into a per-test temp workspace by patching the module-level
 and by seeding a small hermetic ``config.template.json`` instead of the large
 committed one.
 
-Known security gap (documented, *not* fixed here -- this issue is test-only):
-``config_loader`` performs **no** environment-name validation. ``env_dir`` /
-``config_path_for`` simply join the name onto ``WORKSPACE_DIR``, so ``..``, an
-absolute path, and a leading-dot name are all accepted and can steer the
-pipeline's artifacts *outside* ``.workspace/``. The real guard lives in
-``environment_admin.sh``'s ``validate_name`` (``[A-Za-z0-9._-]``), not in the
-Python layer that ``backend.py`` / ``frontend.py`` call. ``TestEnvNamePathTraversal``
-documents the current (escaping) behaviour and asserts the *desired* rejection
-as ``expectedFailure`` cases, so the suite stays green until a
-``validate_env_name`` seam is added -- tracked by the follow-up issue opened
-alongside this PR. ``normalize_works`` *does* validate work names/scope/output,
-and those negative cases pass.
+Environment names are validated by ``validate_env_name`` (issue #121), which
+mirrors ``environment_admin.sh``'s ``validate_name`` (``[A-Za-z0-9._-]``), so
+``..``, an absolute path, and a leading-dot name are rejected and can never
+steer artifacts outside ``.workspace/`` (``TestEnvNamePathTraversal``).
+``normalize_works`` also validates work names/scope/output.
 """
 
 import json
@@ -465,59 +458,57 @@ class TestResolveEnvironment(_ConfigLoaderCase, unittest.TestCase):
 class TestEnvNamePathTraversal(_ConfigLoaderCase, unittest.TestCase):
     """Environment-name / path-traversal rejection -- the security-critical path.
 
-    ISSUE #72 asks that ``..``, ``/`` (absolute), and a leading-dot name be
-    *refused* and never escape ``.workspace/``. **They are not refused today:**
-    ``config_loader`` performs no environment-name validation -- ``env_dir`` /
-    ``config_path_for`` just join the name onto ``WORKSPACE_DIR`` -- so these
-    names are accepted and can point the pipeline's artifacts outside
-    ``.workspace/``. The real guard is ``environment_admin.sh``'s ``validate_name``
-    (``[A-Za-z0-9._-]``), not this Python layer that ``backend.py``/``frontend.py``
-    call.
-
-    This is a KNOWN GAP, not a regression being masked. ``test_current_behavior_*``
-    documents the escaping reality (passing today). The ``@unittest.expectedFailure``
-    cases assert the *desired* rejection (a raise) so the suite stays green until a
-    ``validate_env_name`` seam is added to ``config_loader`` -- they flip to real
-    passes (and CI flags the now-unexpected success) when that seam lands. The
-    follow-up issue opened alongside this PR tracks the fix.
+    ``env_dir`` / ``config_path_for`` (and so ``load_config`` /
+    ``resolve_environment``) route every non-root name through
+    ``validate_env_name``, which mirrors ``environment_admin.sh``'s
+    ``validate_name`` (``[A-Za-z0-9._-]``; no ``..``; no leading dot).
     """
 
-    def test_current_behavior_double_dot_escapes_workspace(self):
-        # Characterization: '..' resolves to the parent of .workspace/ -- it escapes.
-        self.assertNotEqual(
-            config_loader.env_dir("..").resolve(),
-            config_loader.WORKSPACE_DIR.resolve(),
-        )
-
-    def test_current_behavior_absolute_name_escapes_workspace(self):
-        # An absolute name wins in a pathlib join and points outside entirely.
-        escaped = config_loader.config_path_for("/etc/passwd")
-        self.assertFalse(str(escaped).startswith(str(config_loader.WORKSPACE_DIR.resolve())))
-
-    def test_current_behavior_leading_dot_accepted(self):
-        # A leading-dot name is accepted -- a hidden subfolder under .workspace/.
-        self.assertEqual(config_loader.env_dir(".hidden"), config_loader.WORKSPACE_DIR / ".hidden")
-
-    @unittest.expectedFailure
-    def test_desired_double_dot_is_rejected(self):
-        with self.assertRaises((ValueError, RuntimeError)):
+    def test_double_dot_is_rejected(self):
+        with self.assertRaises(ValueError):
             config_loader.env_dir("..")
-        with self.assertRaises((ValueError, RuntimeError)):
+        with self.assertRaises(ValueError):
             config_loader.config_path_for("..")
 
-    @unittest.expectedFailure
-    def test_desired_absolute_name_is_rejected(self):
-        with self.assertRaises((ValueError, RuntimeError)):
+    def test_absolute_name_is_rejected(self):
+        with self.assertRaises(ValueError):
             config_loader.env_dir("/etc/passwd")
-        with self.assertRaises((ValueError, RuntimeError)):
+        with self.assertRaises(ValueError):
             config_loader.config_path_for("/etc/passwd")
 
-    @unittest.expectedFailure
-    def test_desired_leading_dot_is_rejected(self):
-        with self.assertRaises((ValueError, RuntimeError)):
+    def test_leading_dot_is_rejected(self):
+        with self.assertRaises(ValueError):
             config_loader.env_dir(".hidden")
-        with self.assertRaises((ValueError, RuntimeError)):
+        with self.assertRaises(ValueError):
             config_loader.config_path_for(".hidden")
+
+    def test_other_unsafe_names_are_rejected(self):
+        for bad in ("a/b", "a\\b", "a..b", "has space", "qa;rm", "caf\u00e9", "a\nb"):
+            with self.subTest(name=bad):
+                with self.assertRaises(ValueError):
+                    config_loader.validate_env_name(bad)
+                with self.assertRaises(ValueError):
+                    config_loader.env_dir(bad)
+
+    def test_empty_is_not_a_valid_name_but_is_the_root_sentinel(self):
+        with self.assertRaises(ValueError):
+            config_loader.validate_env_name("")
+        self.assertEqual(config_loader.env_dir(""), config_loader.WORKSPACE_DIR)
+        self.assertEqual(config_loader.env_dir(None), config_loader.WORKSPACE_DIR)
+
+    def test_valid_names_pass_through(self):
+        for good in ("QA", "dev-1", "env_2", "v1.2", "a.b-c_D"):
+            with self.subTest(name=good):
+                self.assertEqual(config_loader.validate_env_name(good), good)
+                self.assertEqual(config_loader.env_dir(good), config_loader.WORKSPACE_DIR / good)
+
+    def test_load_config_and_resolve_environment_reject_bad_names(self):
+        for fn in (config_loader.load_config, config_loader.resolve_environment):
+            with self.subTest(fn=fn.__name__):
+                with self.assertRaises(ValueError):
+                    fn("..", auto_bootstrap=True)
+                with self.assertRaises(ValueError):
+                    fn("/etc/passwd", auto_bootstrap=True)
 
 
 if __name__ == "__main__":
