@@ -1628,7 +1628,9 @@ class TestArtifactLoaderLogging(unittest.TestCase):
             (tmp / "wiki.ndjson").write_text(
                 json.dumps({"filename": "a.png", "sid": 1}) + "\n", encoding="utf-8"
             )
-            (tmp / "tags_index.json").write_text(json.dumps({"total_screenshots": 1}), encoding="utf-8")
+            (tmp / "tags_index.json").write_text(
+                json.dumps({"total_screenshots": 1}), encoding="utf-8"
+            )
             data = self._data(tmp, self._env_config(tmp))
             self.assertIn("sk1", data.load_work_results()["work1"])
             self.assertEqual(data.load_annotations()["a.png"]["text"], "hi")

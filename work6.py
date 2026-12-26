@@ -225,7 +225,10 @@ def main():
     if not n_list:
         raise SystemExit("--ngrams must list at least one value")
 
-    _env, config = config_loader.resolve_environment(args.env)
+    try:
+        _env, config = config_loader.resolve_environment(args.env)
+    except ValueError as exc:
+        parser.error(str(exc))
     input_path = args.input or str(config["env_dir"] / "work1_generic.jsonl")
     output_path = args.output or str(
         config["env_dir"] / result_file_for(config, "work6_tag_candidates.jsonl")

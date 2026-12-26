@@ -115,7 +115,10 @@ def main():
     )
     args = parser.parse_args()
 
-    _env, config = config_loader.resolve_environment(args.env)
+    try:
+        _env, config = config_loader.resolve_environment(args.env)
+    except ValueError as exc:
+        parser.error(str(exc))
     source_dir = (
         [os.path.expanduser(args.screenshot_dir)] if args.screenshot_dir else config["source_dir"]
     )

@@ -1118,7 +1118,10 @@ def demote_alias(ent, alias_form):
 
 
 def cmd_build(args):
-    env, config = config_loader.resolve_environment(args.env)
+    try:
+        env, config = config_loader.resolve_environment(args.env)
+    except ValueError as exc:
+        raise SystemExit(f"invalid environment: {exc}") from exc
     env_dir = config["env_dir"]
     entities_path = args.input or str(env_dir / "named_entities.jsonl")
     candidates_path = (
