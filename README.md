@@ -315,6 +315,29 @@ Two more producers follow the same pattern:
   tags each screenshot against the registry and `apply` folds human review
   decisions back in. Design: [NamedEntityRecognition_v3.md](Plans/NamedEntityRecognition_v3.md).
 
+  **Rebuilds are persistent.** `build` reads the existing registry at its
+  destination (a missing file is a normal first build) and reconciles it with the
+  freshly generated entities before writing anything, so re-running it does not
+  discard human review:
+  - Entities are matched by exact `id`, then by a unique folded name key
+    (`Wittek Adam` matches `Adam Wittek`). A matched entity keeps its `id`,
+    canonical display, `status` and every `kind: "aka"` alias verbatim (a prior
+    entry always wins over a generated one with the same folded form, and nothing
+    without `by: "human"` is ever promoted to confirmed). `count`, `type`,
+    `confidence` and orthographic variants are refreshed from the current input,
+    never summed with old values.
+  - Rejected (`status: "deprecated"`) proposals stay as tombstones and are not
+    proposed again; undecided proposals are regenerated from the current input.
+  - A curated entity (one with an AKA alias or a rejected proposal) that no longer
+    appears in the input is kept with `count: 0`; an uncurated one is dropped as before.
+  - `--backup` writes `aliases.curated.json` from the reconciled registry, so a
+    rebuild keeps the previously confirmed AKA subset.
+  - Ambiguity never gets guessed: an existing registry that is unreadable, not a
+    list of entity objects, has duplicate `id`s, or matches more than one entity
+    makes `build` exit with an error **before** the registry or the backup is
+    touched. Fix or move the file and re-run. Concurrent `build`/`apply` runs are
+    not coordinated.
+
 ### 3. Extending the worker set
 
 To add a new per-picture operation, create the next worker module from
