@@ -95,6 +95,8 @@ jobs:
       - name: install pip-audit
         run: pip install 'pip-audit==2.10.1'
       - name: audit locked runtime dependencies
+        id: runtime_audit
         run: pip-audit -r requirements.lock
       - name: audit dev tooling dependencies
+        if: ${{ !cancelled() && steps.runtime_audit.outcome != 'skipped' }}
         run: pip-audit -r requirements-dev.txt
