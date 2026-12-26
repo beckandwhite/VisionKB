@@ -13,6 +13,7 @@ inputs rather than to server boot. Nothing here has import-time side effects
 """
 
 import json
+import logging
 import math
 import os
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 import tracker
 
 UTC = timezone.utc
+
+log = logging.getLogger("viewdata")
 
 OCR_LINE_MAX = 100
 OCR_LINES_MAX = 8
@@ -113,8 +116,10 @@ class ViewData:
                         source_key = record.get("source_key")
                         if source_key:
                             by_source[source_key] = record
-            except OSError:
-                pass
+            except FileNotFoundError:
+                pass  # layer not built yet -- normal on a fresh install
+            except OSError as exc:
+                log.warning("could not read %s: %s", path, exc)
             results[work.get("name")] = by_source
         return results
 
@@ -204,8 +209,10 @@ class ViewData:
                     rec.pop("embedding_vector", None)
                     name = rec.get("filename") or "unknown"
                     by_name[name] = rec
-        except OSError:
-            pass
+        except FileNotFoundError:
+            pass  # artifact not built yet -- silent by design
+        except OSError as exc:
+            log.warning("could not read %s: %s", self.annot_path, exc)
         return by_name
 
     def load_wiki(self):
@@ -223,8 +230,10 @@ class ViewData:
                         continue
                     name = rec.get("filename") or "unknown-{}".format(rec.get("sid", ""))
                     by_name[name] = rec
-        except OSError:
-            pass
+        except FileNotFoundError:
+            pass  # artifact not built yet -- silent by design
+        except OSError as exc:
+            log.warning("could not read %s: %s", self.wiki_path, exc)
         return by_name
 
     def load_tags_index(self):
@@ -232,8 +241,13 @@ class ViewData:
         try:
             with open(self.tags_path, encoding="utf-8") as fh:
                 return json.load(fh)
-        except (OSError, ValueError, TypeError):
-            return {"total_screenshots": 0, "unique_tags": 0, "top_tags": [], "edges": []}
+        except FileNotFoundError:
+            pass  # artifact not built yet -- silent by design
+        except OSError as exc:
+            log.warning("could not read %s: %s", self.tags_path, exc)
+        except (ValueError, TypeError) as exc:
+            log.warning("could not parse %s: %s", self.tags_path, exc)
+        return {"total_screenshots": 0, "unique_tags": 0, "top_tags": [], "edges": []}
 
     def _thumb_path_for(self, filename):
         """Absolute path to thumbnails/<stem>.jpg, or None if absent.

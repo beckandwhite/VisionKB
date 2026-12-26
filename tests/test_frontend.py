@@ -56,7 +56,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1531,6 +1531,110 @@ class TestTokenlessHostGuard(unittest.TestCase):
             resp.read()
             conn.close()
         self.assertEqual(status, 401)
+
+
+class TestArtifactLoaderLogging(unittest.TestCase):
+    """The four artifact loaders must warn on unreadable/unparseable files (issue #148).
+
+    A missing artifact (first run / layer not built) stays silent: only a
+    FileNotFoundError is swallowed without a log line. Any other OSError, and a
+    corrupt-but-present tags_index.json, must emit exactly one WARNING carrying
+    the path and the reason, while the loaders still return their empty shapes.
+    """
+
+    EMPTY_TAGS = {"total_screenshots": 0, "unique_tags": 0, "top_tags": [], "edges": []}
+
+    def setUp(self):
+        self.cap = _Capture()
+        self.cap.setLevel(logging.DEBUG)
+        viewdata.log.addHandler(self.cap)
+        self._old_level = viewdata.log.level
+        viewdata.log.setLevel(logging.DEBUG)
+
+    def tearDown(self):
+        viewdata.log.setLevel(self._old_level)
+        viewdata.log.removeHandler(self.cap)
+
+    def _warnings(self):
+        return [r for r in self.cap.records if r.levelno == logging.WARNING]
+
+    @staticmethod
+    def _data(tmp, env_config=None):
+        data = viewdata.ViewData(env_config=env_config)
+        data.annot_path = str(tmp / "annotations.jsonl")
+        data.wiki_path = str(tmp / "wiki.ndjson")
+        data.tags_path = str(tmp / "tags_index.json")
+        return data
+
+    @staticmethod
+    def _env_config(tmp):
+        return {
+            "env_dir": tmp,
+            "works": [{"name": "work1", "output": "jsonl", "result_file": "result.jsonl"}],
+        }
+
+    def test_missing_files_stay_silent(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            data = self._data(tmp, self._env_config(tmp))  # no artifact files exist
+            self.assertEqual(data.load_work_results(), {"work1": {}})
+            self.assertEqual(data.load_annotations(), {})
+            self.assertEqual(data.load_wiki(), {})
+            self.assertEqual(data.load_tags_index(), self.EMPTY_TAGS)
+        self.assertEqual(self._warnings(), [], "a missing artifact must not warn")
+
+    def test_unreadable_work_results_warns_with_path_and_reason(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "result.jsonl").mkdir()  # a directory where the artifact should be
+            results = self._data(tmp, self._env_config(tmp)).load_work_results()
+        self.assertEqual(results, {"work1": {}})
+        self.assertEqual(len(self._warnings()), 1)
+        self.assertIn("result.jsonl", self._warnings()[0].getMessage())
+
+    def test_unreadable_annotations_warns(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "annotations.jsonl").mkdir()
+            self.assertEqual(self._data(tmp).load_annotations(), {})
+        self.assertEqual(len(self._warnings()), 1)
+        self.assertIn("annotations.jsonl", self._warnings()[0].getMessage())
+
+    def test_unreadable_wiki_warns(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "wiki.ndjson").mkdir()
+            self.assertEqual(self._data(tmp).load_wiki(), {})
+        self.assertEqual(len(self._warnings()), 1)
+        self.assertIn("wiki.ndjson", self._warnings()[0].getMessage())
+
+    def test_corrupt_tags_index_warns_but_empty_shape_returned(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "tags_index.json").write_text("{ this is not valid json", encoding="utf-8")
+            self.assertEqual(self._data(tmp).load_tags_index(), self.EMPTY_TAGS)
+        self.assertEqual(len(self._warnings()), 1)
+        self.assertIn("tags_index.json", self._warnings()[0].getMessage())
+
+    def test_readable_files_stay_silent(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "result.jsonl").write_text(
+                json.dumps({"source_key": "sk1", "value": 1}) + "\n", encoding="utf-8"
+            )
+            (tmp / "annotations.jsonl").write_text(
+                json.dumps({"filename": "a.png", "text": "hi"}) + "\n", encoding="utf-8"
+            )
+            (tmp / "wiki.ndjson").write_text(
+                json.dumps({"filename": "a.png", "sid": 1}) + "\n", encoding="utf-8"
+            )
+            (tmp / "tags_index.json").write_text(json.dumps({"total_screenshots": 1}), encoding="utf-8")
+            data = self._data(tmp, self._env_config(tmp))
+            self.assertIn("sk1", data.load_work_results()["work1"])
+            self.assertEqual(data.load_annotations()["a.png"]["text"], "hi")
+            self.assertEqual(data.load_wiki()["a.png"]["sid"], 1)
+            self.assertEqual(data.load_tags_index()["total_screenshots"], 1)
+        self.assertEqual(self._warnings(), [], "healthy reads must not warn")
 
 
 if __name__ == "__main__":
