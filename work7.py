@@ -21,6 +21,8 @@ Subcommands (all stdlib-only, Python 3.11, atomic tempfile+os.replace writes):
 
   build   ingest named_entities.jsonl (+ optional work6 candidates) -> build an
           ortho-merged, typed, AKA-proposed canonical_tags.json.
+          Rebuilds reconcile with the existing registry: curated aliases and
+          rejected proposals are preserved, generated data is refreshed.
   resolve fold a registry into an alias index and tag each screenshot from
           its work1 answer, emitting canonical tags[] + an unresolved.log
             (unmatched mentions = next run's alias proposals = the growth feed).
@@ -701,9 +703,191 @@ def _best_target(canon, p):
     return best if best else None
 
 
+class RegistryReconcileError(ValueError):
+    """The existing registry cannot be safely reconciled with a rebuild."""
+
+
+def _is_rejected(proposal):
+    return proposal.get("status") == "deprecated"
+
+
+def _is_curated(ent):
+    """True when an entity carries human-reviewed state: any AKA alias (whatever
+    its status) or a rejected proposal (a tombstone)."""
+    return any(a.get("kind") == "aka" for a in ent.get("aliases", [])) or any(
+        _is_rejected(p) for p in ent.get("proposed_aka", [])
+    )
+
+
+def _entity_key(ent):
+    return norm_key(_tokens(ent["canonical"]))
+
+
+def _validate_form_list(ent, field, where):
+    items = ent.get(field, [])
+    if not isinstance(items, list):
+        raise RegistryReconcileError(f"{where}: {field!r} is not a list")
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("form"), str):
+            raise RegistryReconcileError(f"{where}: {field!r} holds a non-alias entry")
+
+
+def load_existing_registry(path):
+    """Read the registry a rebuild is about to replace.
+
+    Returns ``None`` when ``path`` does not exist (a normal first build).  An
+    unreadable, unparseable or malformed registry raises
+    ``RegistryReconcileError`` -- never start fresh over curated knowledge."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            registry = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise RegistryReconcileError(f"existing registry {path} is unreadable: {exc}") from exc
+    if not isinstance(registry, list):
+        raise RegistryReconcileError(f"existing registry {path} is not a list of entities")
+    seen = set()
+    for i, ent in enumerate(registry):
+        where = f"existing registry {path} entry {i}"
+        if not isinstance(ent, dict):
+            raise RegistryReconcileError(f"{where}: not an entity object")
+        for field in ("id", "canonical"):
+            if not isinstance(ent.get(field), str) or not ent[field]:
+                raise RegistryReconcileError(f"{where}: missing string {field!r}")
+        if ent["id"] in seen:
+            raise RegistryReconcileError(f"{where}: duplicate id {ent['id']!r}")
+        seen.add(ent["id"])
+        _validate_form_list(ent, "aliases", where)
+        _validate_form_list(ent, "proposed_aka", where)
+    return registry
+
+
+def _match_existing(generated, existing):
+    """Pair each existing entity with at most one generated entity.
+
+    Exact ``id`` first, then a unique ``norm_key(_tokens(canonical))`` match.
+    Anything ambiguous raises (before any write) instead of guessing.
+    Returns ``{existing index: generated index}``."""
+    by_id = defaultdict(list)
+    by_key = defaultdict(list)
+    for gi, g in enumerate(generated):
+        by_id[g["id"]].append(gi)
+        key = _entity_key(g)
+        if key:
+            by_key[key].append(gi)
+    pairs = {}
+    claimed = {}
+    for oi, old in enumerate(existing):
+        cands = by_id.get(old["id"], [])
+        how = f"id {old['id']!r}"
+        if not cands:
+            key = _entity_key(old)
+            cands = by_key.get(key, []) if key else []
+            how = f"name {old['canonical']!r}"
+        if not cands:
+            continue
+        if len(cands) > 1:
+            raise RegistryReconcileError(
+                f"ambiguous rebuild: existing entity {old['id']!r} matches "
+                f"{len(cands)} generated entities by {how}"
+            )
+        gi = cands[0]
+        if gi in claimed:
+            raise RegistryReconcileError(
+                f"ambiguous rebuild: generated entity {generated[gi]['id']!r} matches "
+                f"existing entities {existing[claimed[gi]]['id']!r} and {old['id']!r}"
+            )
+        claimed[gi] = oi
+        pairs[oi] = gi
+    return pairs
+
+
+def _copy(obj):
+    return json.loads(json.dumps(obj))
+
+
+def _tombstones(old):
+    """Rejected proposals, carried verbatim (one per folded form)."""
+    out = []
+    seen = set()
+    for p in old.get("proposed_aka", []):
+        if _is_rejected(p) and fold(p["form"]) not in seen:
+            seen.add(fold(p["form"]))
+            out.append(_copy(p))
+    return out
+
+
+def _reconcile_one(old, gen):
+    """Merge one existing entity with its regenerated counterpart: identity,
+    display, status and curated state come from ``old``; observations (count,
+    type, confidence, orthographic forms) come from ``gen``."""
+    ent = _copy(old)  # keeps id, canonical, status and any unknown fields
+    ent["type"] = gen["type"]
+    ent["confidence"] = gen["confidence"]
+    ent["count"] = gen["count"]
+    curated = [a for a in old.get("aliases", []) if a.get("kind") != "orthographic"]
+    seen = {fold(ent["canonical"])} | {fold(a["form"]) for a in curated}
+    candidates = list(gen["aliases"])
+    if fold(gen["canonical"]) != fold(ent["canonical"]):
+        candidates.insert(
+            0, {"form": gen["canonical"], "kind": "orthographic", "relation": "identity"}
+        )
+    ortho = []
+    for a in candidates:
+        if fold(a["form"]) in seen:
+            continue
+        seen.add(fold(a["form"]))
+        ortho.append(a)
+    ent["aliases"] = ortho + _copy(curated)
+    ent["proposed_aka"] = _tombstones(old)
+    return ent
+
+
+def reconcile_registry(generated, existing):
+    """Merge freshly generated entities with the existing registry's curation.
+
+    Returns ``(canon, stats)``.  Run before proposal attachment, finalize,
+    backup and replacement so human decisions survive a rebuild.  Existing
+    entities missing from the new inputs are kept (count 0) only if curated;
+    uncurated ones keep the old generated-data pruning.  Raises
+    ``RegistryReconcileError`` on any ambiguity."""
+    if not existing:
+        return list(generated), {"matched": 0, "absent_kept": 0, "absent_dropped": 0}
+    pairs = _match_existing(generated, existing)
+    by_gen = {gi: oi for oi, gi in pairs.items()}
+    canon = [
+        _reconcile_one(existing[by_gen[gi]], gen) if gi in by_gen else gen
+        for gi, gen in enumerate(generated)
+    ]
+    kept = dropped = 0
+    for oi, old in enumerate(existing):
+        if oi in pairs:
+            continue
+        if not _is_curated(old):
+            dropped += 1
+            continue
+        ent = _copy(old)
+        ent.setdefault("type", "Other")
+        ent["count"] = 0
+        ent["proposed_aka"] = _tombstones(old)
+        canon.append(ent)
+        kept += 1
+    stats = {"matched": len(pairs), "absent_kept": kept, "absent_dropped": dropped}
+    return canon, stats
+
+
 def finalize(canon, backup, repo_root):
-    """Drop empty canons, sort.  Optionally back up aka knowledge to git root."""
-    canon = [e for e in canon if e["count"] > 0 or e.get("aliases")]
+    """Drop empty canons, sort.  Optionally back up aka knowledge to git root.
+
+    An entity survives if it has occurrences, aliases, or a rejection tombstone."""
+    canon = [
+        e
+        for e in canon
+        if e["count"] > 0
+        or e.get("aliases")
+        or any(_is_rejected(p) for p in e.get("proposed_aka", []))
+    ]
     canon.sort(key=lambda x: (-x["count"], x["type"].lower(), x["canonical"].lower()))
     if backup:
         aka = [
@@ -948,6 +1132,13 @@ def cmd_build(args):
     if not os.path.isfile(entities_path):
         raise SystemExit(f"named entities input not found: {entities_path}")
 
+    # Read the registry we are about to replace *before* any write (including the
+    # --backup file) so curated knowledge is reconciled, not overwritten.
+    try:
+        existing = load_existing_registry(registry_path)
+    except RegistryReconcileError as exc:
+        raise SystemExit(f"build aborted, nothing written: {exc}") from exc
+
     print(f"build: loading {entities_path}", flush=True)
     entities = list(load_entities(entities_path))
     print(f"  {len(entities)} raw entities", file=sys.stderr)
@@ -963,6 +1154,17 @@ def cmd_build(args):
     canon = add_scene_entities(candidates_path, canon, args.min_count, args.per_n)
     canonical_before = len(canon)
     n_scene = canonical_before - n_entities
+
+    try:
+        canon, rec = reconcile_registry(canon, existing)
+    except RegistryReconcileError as exc:
+        raise SystemExit(f"build aborted, nothing written: {exc}") from exc
+    if existing is not None:
+        print(
+            f"  reconciled with existing registry: {rec['matched']} matched, "
+            f"{rec['absent_kept']} curated kept absent, {rec['absent_dropped']} uncurated dropped",
+            file=sys.stderr,
+        )
 
     proposals = []
     if args.fuzzy:
